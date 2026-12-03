@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from aidev_agent.enums import ChannelType
+from aidev_agent.services.messages_handler.control import ControlInputError, control_run_id, encode_input
 from aidev_agent.services.messages_handler.factory import message_handler_factory
 from aidev_agent.services.sandbox_pv_files import (
     SandboxFileError,
@@ -42,6 +43,33 @@ def _parse_positive_int(value, default):
 
 class ChatSessionViewSet(PluginViewSet):
     session_type: str = "dev" if is_local_dev() else "agent"
+
+    @action(["POST"], url_path="steer", detail=True)
+    def steer(self, request, pk, **kwargs):
+        """Deliver input to the existing producer; never create or resume an Agent."""
+        self._check_session_owner(request, pk, require_access=True)
+        run_id = request.data.get("expected_run_id")
+        message_id = request.data.get("message_id")
+        content = request.data.get("content")
+        try:
+            encode_input(run_id, message_id, content)
+            control_id = control_run_id(run_id, request.data.get("generation"))
+        except (ControlInputError, TypeError):
+            return Response({"code": "INVALID_STEER_INPUT", "message": "无效的引导消息"}, status=400)
+        handler = message_handler_factory.get()
+        publish = getattr(handler, "publish_control", None)
+        if not callable(publish):
+            return Response({"code": "STEER_UNSUPPORTED", "message": "当前运行不支持引导"}, status=409)
+        try:
+            status = publish(pk, control_id, message_id, content)
+        except ControlInputError as exc:
+            return Response({"code": str(exc), "message": "当前运行无法接收引导消息"}, status=409)
+        except Exception:
+            logger.exception("Failed to publish steer input")
+            return Response(
+                {"code": "STEER_UNCONFIRMED", "message": "未能确认引导消息，请使用相同消息 ID 重试"}, status=503
+            )
+        return Response({"run_id": run_id, "message_id": message_id, "status": status}, status=202)
 
     @property
     def channel_type(self):

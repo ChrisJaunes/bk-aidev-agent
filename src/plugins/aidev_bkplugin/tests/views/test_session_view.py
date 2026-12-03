@@ -62,6 +62,41 @@ def _view(view_cls, api):
     return view
 
 
+def test_steer_checks_session_access_and_does_not_start_agent(monkeypatch):
+    api = MagicMock()
+    handler = MagicMock()
+    handler.publish_control.return_value = "published"
+    monkeypatch.setattr(session_mod.message_handler_factory, "get", lambda: handler)
+    data = {"expected_run_id": "run", "generation": "gen", "message_id": "input", "content": "new direction"}
+    response = _view(session_mod.ChatSessionViewSet, api).steer(_request(data=data), "session")
+    assert response.status_code == 202 and response.data["status"] == "published"
+    api.retrieve_chat_session.assert_called_once_with(
+        path_params={"session_code": "session"}, headers={"X-BKAIDEV-USER": "alice"}
+    )
+    handler.publish_control.assert_called_once_with(
+        "session", session_mod.control_run_id("run", "gen"), "input", "new direction"
+    )
+
+
+def test_steer_rejects_closed_run(monkeypatch):
+    handler = MagicMock()
+    handler.publish_control.side_effect = session_mod.ControlInputError("NO_ACTIVE_RUN")
+    monkeypatch.setattr(session_mod.message_handler_factory, "get", lambda: handler)
+    data = {"expected_run_id": "run", "generation": "gen", "message_id": "input", "content": "new direction"}
+    response = _view(session_mod.ChatSessionViewSet, MagicMock()).steer(_request(data=data), "session")
+    assert response.status_code == 409 and response.data["code"] == "NO_ACTIVE_RUN"
+
+
+def test_steer_never_publishes_when_session_access_is_denied(monkeypatch):
+    handler = MagicMock()
+    monkeypatch.setattr(session_mod.message_handler_factory, "get", lambda: handler)
+    view = _view(session_mod.ChatSessionViewSet, MagicMock())
+    view._check_session_owner = MagicMock(side_effect=PermissionError("denied"))
+    with pytest.raises(PermissionError):
+        view.steer(_request(data={"content": "private input"}), "session")
+    handler.publish_control.assert_not_called()
+
+
 def test_list_without_pagination_returns_legacy_array():
     api = MagicMock()
     api.list_chat_session.return_value = {"data": [_session("v2"), _session("v1", "v1")]}

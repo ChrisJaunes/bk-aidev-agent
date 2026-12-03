@@ -153,6 +153,25 @@ export function useMessageSender(params: UseMessageSenderParams): UseMessageSend
       throw new Error('[ChatBot] Cannot send message: no active session');
     }
 
+    // A completed run may leave a legacy business flag behind; only steer a live SDK stream.
+    if (chatHelper.value.agent.isChatting.value) {
+      const docSchema = options.property?.docSchema as TagSchema | undefined;
+      if (
+        typeof message !== 'string' ||
+        selectedShortcut.value ||
+        docSchema?.some(line => line.some(node => node.type === 'tag'))
+      ) {
+        throw new Error('当前会话引导仅支持纯文本，请在任务结束后发送附件或快捷指令');
+      }
+      const submittedDraft = userInput.value;
+      await chatHelper.value.agent.steerMessage(message, sessionCode);
+      if (chatHelper.value?.session.current?.value?.sessionCode === sessionCode && userInput.value === submittedDraft) {
+        userInput.value = [[]];
+        cite.value = '';
+      }
+      return;
+    }
+
     // 清空输入框和引用
     userInput.value = [[]];
     cite.value = '';

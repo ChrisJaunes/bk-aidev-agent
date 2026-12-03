@@ -135,7 +135,8 @@ export class ChatBusinessManager {
     this.config = config;
     this.modelSelection = modelSelection ?? new ModelSelectionManager(agentModule, sessionModule);
 
-    this._isGenerating = ref(false);
+    // Share the SDK lifecycle state: SSE completion must clear the business flag too.
+    this._isGenerating = agentModule.isChatting;
     this._isStopLoading = ref(false);
   }
   /**

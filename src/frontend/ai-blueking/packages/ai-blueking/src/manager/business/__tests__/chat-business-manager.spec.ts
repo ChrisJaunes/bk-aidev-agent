@@ -60,6 +60,17 @@ describe('ChatBusinessManager', () => {
   });
 
   describe('sendMessage', () => {
+    it('follows SDK completion across consecutive turns without a separate business callback', async () => {
+      for (const content of ['first turn', 'second turn', 'third turn']) {
+        await manager.sendMessage(content, 'session-1');
+        expect(manager.isGenerating.value).toBe(true);
+        // SDK finishSuccessfully / failWithError clears this ref when SSE completes.
+        mocks.mockAgentModule.isChatting.value = false;
+        expect(manager.isGenerating.value).toBe(false);
+      }
+      expect(mocks.mockAgentModule.chat).toHaveBeenCalledTimes(3);
+    });
+
     it('should call agentModule.chat and set isGenerating', async () => {
       await manager.sendMessage('hello', 'session-1');
 

@@ -28,6 +28,7 @@ import { ref } from 'vue';
 
 import {
   AGUIProtocol,
+  CustomEventName,
   ApprovalInterruptTicketStatus,
   EventType,
   IApprovalInterrupt,
@@ -43,6 +44,7 @@ import type { IMediatorModule } from '../mediator';
 import type { IInterruptMessage, IMessageProperty, IUserMessage, IUserOperationPayload } from '../message/type';
 import type { IAgentInfo, ILlmItem, ILlmListQuery, ReasoningEffort, StreamMode } from './type';
 import { SessionStatus } from '../session/type';
+import { createInputId } from './input-id';
 
 /** SSE 静默重连最大次数（退避总时长约 23s，落在后端 orphan grace ~30s 内） */
 const MAX_RECONNECT_ATTEMPTS = 5;
@@ -118,6 +120,103 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
   let reconnectAttempt = 0;
   /** 本轮流是否已收到 RUN_FINISHED */
   let runFinished = false;
+  const steeringRunId = ref<string | null>(null);
+  let steeringGeneration: string | null = null;
+  const pendingSteers = new Set<string>();
+  const retrySteers = new Map<string, string>();
+
+  const finishSteering = () => {
+    steeringRunId.value = null;
+    steeringGeneration = null;
+    for (const id of pendingSteers) {
+      const message = mediator.message?.getMessageByMessageId(`${id}:status`);
+      if (message) message.content = '本次引导未确认生效';
+    }
+    pendingSteers.clear();
+    retrySteers.clear();
+  };
+
+  const handleSteeringEvent = (value: {
+    status: string;
+    generation?: string;
+    persisted?: boolean;
+    run_id: string;
+    message_id?: string;
+    input_id?: string;
+    content?: string;
+  }) => {
+    if (value.status === 'ready') {
+      steeringGeneration = value.generation || null;
+      steeringRunId.value = steeringGeneration ? value.run_id : null;
+      return;
+    }
+    if (!['received', 'applied'].includes(value.status) || !value.message_id || !value.input_id) return;
+    const existing =
+      mediator.message?.getMessageByMessageId(value.input_id) ||
+      mediator.message?.getMessageByMessageId(value.message_id);
+    if (existing) {
+      existing.messageId = value.message_id;
+    } else {
+      mediator.message?.plusMessage({
+        role: MessageRole.User,
+        messageId: value.message_id,
+        content: value.content || '',
+        status: MessageStatus.Complete,
+      });
+    }
+    pendingSteers.delete(value.input_id);
+    for (const [key, id] of retrySteers) {
+      if (id === value.input_id) retrySteers.delete(key);
+    }
+    const notice = mediator.message?.getMessageByMessageId(`${value.input_id}:status`);
+    if (notice) {
+      notice.content =
+        value.status === 'applied'
+          ? '引导已加入上下文'
+          : value.persisted === false
+            ? '引导已收到，但会话保存失败'
+            : value.persisted === true
+              ? '引导已收到并保存，等待下一次模型处理'
+              : '引导已收到，等待下一次模型处理';
+    }
+  };
+
+  const steerMessage = async (content: string, sessionCode: string, inputId?: string) => {
+    const runId = steeringRunId.value;
+    const generation = steeringGeneration;
+    if (!generation || !runId || activeStreamContext?.sessionCode !== sessionCode || runFinished) {
+      throw new Error('当前运行尚未就绪或不支持会话引导');
+    }
+    if (!content.trim()) throw new Error('引导消息不能为空');
+    const retryKey = JSON.stringify([sessionCode, runId, generation, content]);
+    const messageId = inputId || retrySteers.get(retryKey) || createInputId();
+    pendingSteers.add(messageId);
+    if (!mediator.message?.getMessageByMessageId(messageId)) {
+      mediator.message?.plusMessage({ role: MessageRole.User, messageId, content, status: MessageStatus.Complete });
+      mediator.message?.plusMessage({
+        role: MessageRole.Info,
+        messageId: `${messageId}:status`,
+        content: '引导已发送，等待当前步骤完成',
+        status: MessageStatus.Complete,
+      });
+    }
+    try {
+      await mediator.http!.session.steerSession(sessionCode, {
+        expected_run_id: runId,
+        generation,
+        message_id: messageId,
+        content,
+      });
+    } catch (error) {
+      if (!pendingSteers.has(messageId)) return;
+      retrySteers.set(retryKey, messageId);
+      if (isSameActiveSession(sessionCode)) {
+        const notice = mediator.message?.getMessageByMessageId(`${messageId}:status`);
+        if (notice) notice.content = '引导发送未获确认，可重试';
+      }
+      throw error;
+    }
+  };
   /** 流世代号：新开流时递增，用于忽略已被替换的旧 SSE 回调 */
   let activeStreamId = 0;
   /** 尚未结束的那条流的世代号；仅当它仍等于 activeStreamId 时才可被 stopChat 封口 */
@@ -418,6 +517,7 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
     }
 
     if (!isReconnect) {
+      finishSteering();
       resetStreamReconnectState();
     }
 
@@ -583,10 +683,14 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
         return;
       }
       const typedEvent = event as IEvent;
+      if (typedEvent?.type === EventType.Custom && typedEvent.name === CustomEventName.RunInputStatus) {
+        handleSteeringEvent(typedEvent.value as Parameters<typeof handleSteeringEvent>[0]);
+      }
       // RUN_FINISHED / RUN_ERROR 均为终端事件：关流后走正常收尾，勿静默重连
       // （用户 stop 后后端推 RUN_ERROR「用户已取消」，而非 RUN_FINISHED）
       if (typedEvent?.type === EventType.RunFinished || typedEvent?.type === EventType.RunError) {
         runFinished = true;
+        finishSteering();
       }
       usedProtocol.onMessage?.call(usedProtocol, event);
     };
@@ -754,6 +858,7 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
     if (activeStreamContext?.sessionCode !== sessionCode) {
       return false;
     }
+    finishSteering();
     const sealedInput = activeStreamContext.input;
     mediator.message?.settleStoppedTurn?.(sessionCode);
     if (sealedInput) {
@@ -775,6 +880,7 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
    * 会使当前流世代失效，避免 abort 后的 onDone 误触发 finishSuccessfully / pollResumeSession
    */
   const abortChat = () => {
+    finishSteering();
     manualAbort = true;
     // 先失效世代，再 abort：FetchClient 同步触发的 onDone 会因 isActiveStream=false 直接返回
     activeStreamId += 1;
@@ -891,6 +997,7 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
   };
 
   const reset = (protocol: ISSEProtocol) => {
+    finishSteering();
     abortChat();
     // 重置状态（保留 manualAbort=true，避免 abort 异步 onDone 误触发重连；下次 streamRequest 会复位）
     usedProtocol = protocol || new AGUIProtocol();
@@ -906,6 +1013,8 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
   };
 
   return {
+    steeringRunId,
+    steerMessage,
     info,
     isInfoLoading,
     isChatting,

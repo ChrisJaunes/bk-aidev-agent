@@ -12,6 +12,7 @@
       v-model:reasoning-effort="reasoningEffort"
       v-model:selected-model="selectedModelName"
       v-model:selected-shortcut="selectedShortcut"
+      :allow-steering="!!chatHelper?.agent?.steeringRunId?.value && isGenerating"
       :chat-loading="effectiveChatLoading"
       :common-tippy-options="effectiveTippyOptions"
       :enable-message-collapse="props.enableMessageCollapse"
@@ -106,7 +107,13 @@
 
   import type { IShortcut } from '../manager/business/types';
   import type { IChatHelper, IRequestOptions } from '../types';
-  import type { ChatBotEmits, ChatBotExpose, ChatBotProps, ChatMessageSlotProps, MessageToolsTippyOptions } from './types';
+  import type {
+    ChatBotEmits,
+    ChatBotExpose,
+    ChatBotProps,
+    ChatMessageSlotProps,
+    MessageToolsTippyOptions,
+  } from './types';
   import type { ILlmItem, ISupportUpload } from '@blueking/chat-helper';
   import type {
     CustomBkFlowTab,

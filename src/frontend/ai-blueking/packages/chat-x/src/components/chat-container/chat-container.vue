@@ -250,6 +250,7 @@
               v-model:cite="cite"
               v-model:reasoning-effort="reasoningEffort"
               v-model:selected-model="selectedModel"
+              :allow-steering="allowSteering"
               :menu-sources="resolvedMenuSources"
               :message-status="inputStatus"
               :model-value="modelValue"

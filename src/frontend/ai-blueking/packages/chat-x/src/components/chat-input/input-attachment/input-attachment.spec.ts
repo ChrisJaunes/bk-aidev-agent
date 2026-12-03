@@ -71,6 +71,18 @@ describe('InputAttachment', () => {
     wrapper?.unmount();
   });
 
+  it('steers without replacing the stop action while streaming', async () => {
+    wrapper = mount(InputAttachment, {
+      props: { messageState: MessageStatus.Streaming, allowSteering: true },
+      global: { directives: { tippy: {} } },
+    });
+    await wrapper.find('.steer-message-button').trigger('click');
+    expect(wrapper.emitted('sendMessage')).toHaveLength(1);
+    expect(wrapper.emitted('stopSending')).toBeUndefined();
+    await wrapper.find('.send-message-icon').trigger('click');
+    expect(wrapper.emitted('stopSending')).toHaveLength(1);
+  });
+
   describe('渲染测试', () => {
     it('应该正确渲染组件', () => {
       wrapper = mount(InputAttachment, {

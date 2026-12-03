@@ -6,13 +6,14 @@ from logging import getLogger
 from typing import Any, ClassVar, Optional
 
 from .base import BaseMessageQueueHandler
+from .control import InMemoryControlMixin
 from .single_process_mixin import SingleProcessMixin
 from .telemetry import record_message_publish_metrics
 
 logger = getLogger(__name__)
 
 
-class InMemoryQueueMessageHandler(SingleProcessMixin, BaseMessageQueueHandler):
+class InMemoryQueueMessageHandler(InMemoryControlMixin, SingleProcessMixin, BaseMessageQueueHandler):
     """基于内存的消息处理器（单进程版本）
 
     使用 Python 内置的 queue.Queue 作为存储，支持与 RabbitMQ 版本相同的消息流转机制。
@@ -58,6 +59,8 @@ class InMemoryQueueMessageHandler(SingleProcessMixin, BaseMessageQueueHandler):
         self._queue_locks: dict[str, threading.Lock] = {}
         # 全局锁：用于创建新队列时的同步
         self._global_lock = threading.Lock()
+        self._producer_owners: set[str] = set()
+        self._control_inboxes: dict = {}
         # 兼容旧 stop() 的 session 级取消；run-scoped 取消由 Helper 的 Event 管理。
         self._cancel_requested: set[str] = set()
         self._cancel_lock = threading.Lock()

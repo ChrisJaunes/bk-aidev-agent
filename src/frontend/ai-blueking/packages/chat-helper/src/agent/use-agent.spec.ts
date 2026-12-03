@@ -10,7 +10,7 @@ import { ref } from 'vue';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { EventType } from '../event';
+import { CustomEventName, EventType } from '../event';
 import { useMessage } from '../message';
 import { MessageRole, MessageStatus, UserOperation } from '../message/type';
 import { SessionStatus } from '../session/type';
@@ -42,6 +42,7 @@ function createHarness() {
   const getMessages = vi.fn().mockResolvedValue([]);
   const getSession = vi.fn().mockResolvedValue(undefined);
   const getLlmsHttp = vi.fn();
+  const steerSession = vi.fn().mockResolvedValue({ status: 'published' });
   const protocol = {
     onDone: vi.fn(),
     onError: vi.fn(),
@@ -53,7 +54,7 @@ function createHarness() {
     http: {
       fetchClient: { streamRequest },
       message: { stopChat: stopChatHttp, getMessages },
-      session: { isResumeSession: vi.fn().mockResolvedValue(false) },
+      session: { isResumeSession: vi.fn().mockResolvedValue(false), steerSession },
       agent: { getLlms: getLlmsHttp, getAgentInfo: vi.fn() },
     },
     session: {
@@ -74,9 +75,150 @@ function createHarness() {
     getMessages,
     getSession,
     getLlmsHttp,
+    steerSession,
     lastStreamCallbacks,
   };
 }
+
+describe('steering an active run', () => {
+  it.each([
+    [true, '引导已收到并保存，等待下一次模型处理'],
+    [false, '引导已收到，但会话保存失败'],
+    [undefined, '引导已收到，等待下一次模型处理'],
+  ])('distinguishes receipt from session persistence (%s)', async (persisted, expected) => {
+    const h = createHarness();
+    await h.agent.streamRequest({ sessionCode: 's1' });
+    const callbacks = h.lastStreamCallbacks();
+    callbacks.onMessage({
+      type: EventType.Custom,
+      name: CustomEventName.RunInputStatus,
+      value: { status: 'ready', run_id: 'run1', generation: 'gen1' },
+    });
+    await h.agent.steerMessage('direction', 's1', 'input1');
+    callbacks.onMessage({
+      type: EventType.Custom,
+      name: CustomEventName.RunInputStatus,
+      value: { status: 'received', run_id: 'run1', input_id: 'input1', message_id: 'saved1', persisted },
+    });
+    expect(h.mediator.message!.getMessageByMessageId('input1:status')!.content).toBe(expected);
+    callbacks.onMessage({ type: EventType.RunFinished, runId: 'run1', threadId: 's1' });
+    expect(h.mediator.message!.getMessageByMessageId('input1:status')!.content).toBe(expected);
+    expect(h.mediator.message!.getMessageByMessageId('saved1')).toBeDefined();
+  });
+
+  it('sends and retries on HTTP-style browsers without randomUUID', async () => {
+    vi.stubGlobal('crypto', undefined);
+    try {
+      const h = createHarness();
+      await h.agent.streamRequest({ sessionCode: 's1' });
+      h.lastStreamCallbacks().onMessage({
+        type: EventType.Custom,
+        name: CustomEventName.RunInputStatus,
+        value: { status: 'ready', run_id: 'run1', generation: 'gen1' },
+      });
+      h.steerSession.mockRejectedValueOnce(new Error('network unavailable'));
+      await expect(h.agent.steerMessage('correction', 's1')).rejects.toThrow('network unavailable');
+      await h.agent.steerMessage('correction', 's1');
+      const firstId = h.steerSession.mock.calls[0][1].message_id;
+      expect(firstId).toBeTruthy();
+      expect(h.steerSession.mock.calls[1][1].message_id).toBe(firstId);
+      expect(h.streamRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('accepts repeated steering messages in the same running turn', async () => {
+    const h = createHarness();
+    await h.agent.streamRequest({ sessionCode: 's1' });
+    const callbacks = h.lastStreamCallbacks();
+    callbacks.onStart();
+    callbacks.onMessage({
+      type: EventType.Custom,
+      name: CustomEventName.RunInputStatus,
+      value: { status: 'ready', run_id: 'run1', generation: 'gen1' },
+    });
+    for (const id of ['input1', 'input2', 'input3']) {
+      await h.agent.steerMessage(`correction ${id}`, 's1', id);
+      callbacks.onMessage({
+        type: EventType.Custom,
+        name: CustomEventName.RunInputStatus,
+        value: { status: 'applied', run_id: 'run1', input_id: id, message_id: `saved-${id}` },
+      });
+    }
+    expect(h.steerSession).toHaveBeenCalledTimes(3);
+    expect(h.streamRequest).toHaveBeenCalledTimes(1);
+    expect(h.agent.steeringRunId.value).toBe('run1');
+    expect(h.agent.isChatting.value).toBe(true);
+  });
+
+  it('reuses the input ID when retrying an unconfirmed send', async () => {
+    const h = createHarness();
+    await h.agent.streamRequest({ sessionCode: 's1' });
+    h.lastStreamCallbacks().onMessage({
+      type: EventType.Custom,
+      name: CustomEventName.RunInputStatus,
+      value: { status: 'ready', run_id: 'run1', generation: 'gen1' },
+    });
+    h.steerSession.mockRejectedValueOnce(new Error('network unavailable'));
+    await expect(h.agent.steerMessage('correction', 's1')).rejects.toThrow();
+    await h.agent.steerMessage('correction', 's1');
+    expect(h.steerSession.mock.calls[0][1].message_id).toBe(h.steerSession.mock.calls[1][1].message_id);
+    expect(h.mediator.message!.list.value.filter(message => message.role === MessageRole.User)).toHaveLength(1);
+  });
+
+  it('uses the current run and original stream, then reconciles the applied input', async () => {
+    const h = createHarness();
+    await h.agent.streamRequest({ sessionCode: 's1' });
+    const callbacks = h.lastStreamCallbacks();
+    callbacks.onStart();
+    callbacks.onMessage({
+      type: EventType.Custom,
+      name: CustomEventName.RunInputStatus,
+      value: { status: 'ready', run_id: 'run1', generation: 'gen1' },
+    });
+    await h.agent.steerMessage('change direction', 's1', 'input1');
+    expect(h.steerSession).toHaveBeenCalledWith('s1', {
+      expected_run_id: 'run1',
+      generation: 'gen1',
+      message_id: 'input1',
+      content: 'change direction',
+    });
+    expect(h.streamRequest).toHaveBeenCalledTimes(1);
+    expect(h.agent.isChatting.value).toBe(true);
+    callbacks.onMessage({
+      type: EventType.Custom,
+      name: CustomEventName.RunInputStatus,
+      value: {
+        status: 'applied',
+        run_id: 'run1',
+        input_id: 'input1',
+        message_id: 'persisted1',
+        content: 'change direction',
+      },
+    });
+    expect(h.mediator.message!.getMessageByMessageId('input1')).toBeUndefined();
+    expect(h.mediator.message!.getMessageByMessageId('persisted1')).toBeDefined();
+    expect(h.mediator.message!.getMessageByMessageId('input1:status')!.content).toBe('引导已加入上下文');
+  });
+
+  it('rejects an unready run and marks unpublished application as unconfirmed on finish', async () => {
+    const h = createHarness();
+    await h.agent.streamRequest({ sessionCode: 's1' });
+    await expect(h.agent.steerMessage('change', 's1', 'id')).rejects.toThrow('尚未就绪');
+    const callbacks = h.lastStreamCallbacks();
+    callbacks.onMessage({
+      type: EventType.Custom,
+      name: CustomEventName.RunInputStatus,
+      value: { status: 'ready', run_id: 'run1', generation: 'gen1' },
+    });
+    await h.agent.steerMessage('change', 's1', 'id');
+    callbacks.onMessage({ type: EventType.RunFinished, runId: 'run1', threadId: 's1' });
+    expect(h.agent.steeringRunId.value).toBeNull();
+    expect(h.mediator.message!.getMessageByMessageId('id:status')!.content).toBe('本次引导未确认生效');
+    await expect(h.agent.steerMessage('late', 's1', 'id2')).rejects.toThrow();
+  });
+});
 
 const pushUserAndStreamingAssistant = (harness: ReturnType<typeof createHarness>) => {
   const userMessage: IMessage = {

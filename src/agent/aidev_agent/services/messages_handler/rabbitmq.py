@@ -17,6 +17,7 @@ from environs import Env
 
 from .base import BaseMessageQueueHandler, ConsumerPreemptedError, QueueTTLConfig
 from .constants import EOD_CHUNK, QueueNamePrefixes
+from .control import RabbitMQControlMixin
 from .replay_buffer_mixin import ReplayBufferMixin
 from .telemetry import record_message_publish_metrics
 
@@ -1256,7 +1257,7 @@ class RabbitMQConnectionPool:
             return self._created_count
 
 
-class RabbitMQMessageHandler(_RabbitMQConsumerMixin, ReplayBufferMixin, BaseMessageQueueHandler):
+class RabbitMQMessageHandler(RabbitMQControlMixin, _RabbitMQConsumerMixin, ReplayBufferMixin, BaseMessageQueueHandler):
     """基于RabbitMQ的消息处理器（多进程版本）
 
     使用 RabbitMQ 作为远端存储，支持分布式场景下的流式消息处理。

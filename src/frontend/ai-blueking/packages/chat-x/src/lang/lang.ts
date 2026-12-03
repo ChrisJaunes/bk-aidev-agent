@@ -28,6 +28,7 @@ import { isEn } from '../common/lang';
 
 export const lang = {
   发送: 'Send',
+  引导: 'Steer',
   停止: 'Stop',
   添加: 'Add',
   Skill: 'Skill',

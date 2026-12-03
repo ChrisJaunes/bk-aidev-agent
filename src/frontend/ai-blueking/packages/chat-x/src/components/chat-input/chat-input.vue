@@ -57,6 +57,7 @@
             @upload="handleUpload"
           />
           <InputAttachment
+            :allow-steering="allowSteering"
             :message-state="messageState"
             :send-disabled-tip="effectiveSendDisabledTip"
             :tippy-options="tippyOptions"
@@ -205,6 +206,7 @@
     (e: 'reasoningEffortChange', model: IModelOption, effort: ReasoningEffort): void;
   };
   export type ChatInputProps = {
+    allowSteering?: boolean;
     accept?: string; // 「文件」项 / 拖拽 / 粘贴的过滤类型，同时用于入队校验
     defaultUploadFiles?: UploadFile[];
     inputMaxHeight?: number;
@@ -410,7 +412,7 @@
         return false;
       }
       // 生成中只允许停止。Fetching 时输入已被清空，放行会连点插入多条空 UserMessage。
-      if (messageState.value && STOP_MESSAGE_STATUSES.includes(messageState.value)) {
+      if (messageState.value && STOP_MESSAGE_STATUSES.includes(messageState.value) && !props.allowSteering) {
         return false;
       }
       // 没有文字也没有附件时不发送，避免空内容进入消息列表
@@ -466,7 +468,7 @@
       if (effectiveSendDisabledTip.value) {
         return;
       }
-      if (messageState.value && STOP_MESSAGE_STATUSES.includes(messageState.value)) {
+      if (messageState.value && STOP_MESSAGE_STATUSES.includes(messageState.value) && !props.allowSteering) {
         return;
       }
       handleSendMessage();
