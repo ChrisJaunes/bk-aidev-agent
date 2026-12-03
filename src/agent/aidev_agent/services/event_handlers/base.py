@@ -259,7 +259,19 @@ class BaseSessionWriter(ABC):
         """
         event_name = getattr(event, "name", "")
 
-        if event_name == SessionPersistenceEventNames.ChatModelEnd.value:
+        if event_name == "run_input_status":
+            value = event.value if isinstance(event.value, dict) else {}
+            message_id = value.get("message_id")
+            if value.get("status") == "applied" and message_id and message_id not in self._written_message_ids:
+                self._create_session_content(
+                    message_id,
+                    PromptRole.USER.value,
+                    value["content"],
+                    "success",
+                    {"message_id": message_id, "steering": True},
+                )
+                self._written_message_ids.add(message_id)
+        elif event_name == SessionPersistenceEventNames.ChatModelEnd.value:
             self.handle_model_end(event)
         elif event_name == SessionPersistenceEventNames.MemorySourceFinalized.value:
             self.handle_memory_source_finalized(event)

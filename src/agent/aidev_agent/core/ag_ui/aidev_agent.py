@@ -234,6 +234,16 @@ class AidevAGUIAgent(LangGraphAGUIAgent):
                     self._dispatch_event(custom_event)
                     yield event_encoder.encode(custom_event)
                     temp_message_emitted = True
+                if event_type == EventType.RUN_STARTED:
+                    runtime = (self.config or {}).get("configurable", {}).get("_steering_run")
+                    if runtime is not None:
+                        yield event_encoder.encode(
+                            CustomEvent(
+                                type=EventType.CUSTOM,
+                                name="run_input_status",
+                                value={"status": "ready", "run_id": runtime.run_id, "generation": runtime.generation},
+                            )
+                        )
             except Exception as e:
                 logger.exception(f"Failed to encode event: {e}")
                 raise e

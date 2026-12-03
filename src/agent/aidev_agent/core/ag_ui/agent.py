@@ -1062,7 +1062,8 @@ class LangGraphAgent:
         # durability：仅在图退出时写一次 checkpoint（对齐 legacy BK-AI 路径）。
         # astream_events 经 **kwargs 透传到 astream；旧版本无此能力时跳过。
         if durability is not None and ("durability" in sig.parameters or "kwargs" in sig.parameters):
-            kwargs["durability"] = durability
+            steering = (config or {}).get("configurable", {}).get("_steering_run")
+            kwargs["durability"] = "sync" if steering is not None else durability
 
         # Only add context if supported
         if "context" in sig.parameters:

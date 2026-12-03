@@ -1569,11 +1569,39 @@ class ChatCompletionAgent(BaseModel):
                     finally:
                         run_coro_sync(self._aclose_chat_models)
                     return
-            yield from async_to_sync_generator(
-                agui_entry.run(agent_input),
-                async_finalizer=self._aclose_chat_models,
-                total_timeout=total_timeout,
-            )
+            from aidev_agent.core.graphs.react.steering import SteeringRun
+            from aidev_agent.services.messages_handler.control import RunControlChannel
+            from aidev_agent.services.messages_handler.factory import message_handler_factory
+
+            handler = message_handler_factory.get()
+            steering = bool((cfg or {}).get("configurable", {}).get("steering_enabled"))
+            steering = steering and isinstance(handler, RunControlChannel)
+            runtime = None
+            if steering:
+                runtime = SteeringRun(
+                    handler,
+                    agent_input.thread_id,
+                    agent_input.run_id,
+                    lambda: GeneratorStreamingHelper.is_cancelled(agent_input.thread_id, run_id=agent_input.run_id),
+                    generation=uuid.uuid4().hex,
+                )
+                handler.open_control(runtime.thread_id, runtime.control_id)
+                agui_entry.config = {
+                    **(agui_entry.config or {}),
+                    "configurable": {**(agui_entry.config or {}).get("configurable", {}), "_steering_run": runtime},
+                }
+            try:
+                yield from async_to_sync_generator(
+                    agui_entry.run(agent_input),
+                    async_finalizer=self._aclose_chat_models,
+                    total_timeout=total_timeout,
+                )
+            finally:
+                if runtime is not None:
+                    try:
+                        handler.release_control(runtime.thread_id, runtime.control_id)
+                    except Exception:
+                        logger.exception("Failed to release run input channel")
 
         return _gen()
 
@@ -1675,6 +1703,7 @@ class ChatCompletionAgent(BaseModel):
             )
         with recording_span("agent.chat.graph.build", attributes={"agent.session.code": self.thread_id}):
             return self.agent_cls.get_agent_executor(
+                enable_steering=execute_kwargs.enable_steering and execute_kwargs.stream and not execute_kwargs.resume,
                 ptc_settings=self.ptc_settings,
                 ptc_session_manager=self._get_ptc_session_manager(),
                 personal_memory_runtime=personal_memory_runtime,

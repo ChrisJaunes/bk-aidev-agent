@@ -26,6 +26,51 @@ function createParams(overrides: Partial<UseMessageSenderParams> = {}): UseMessa
 
 describe('useMessageSender', () => {
   describe('doSendMessage', () => {
+    it('steers the running agent without sending a new chat', async () => {
+      const params = createParams();
+      params.chatHelper.value!.session.current.value = { sessionCode: 'session-1' } as any;
+      const steer = vi.fn().mockResolvedValue(undefined);
+      params.chatHelper.value!.agent.isChatting.value = true;
+      params.chatHelper.value!.agent.steerMessage = steer;
+      const sender = useMessageSender(params);
+      sender.userInput.value = 'correction';
+      await sender.doSendMessage('correction');
+      expect(steer).toHaveBeenCalledWith('correction', 'session-1');
+      expect(params.chatBusinessManager.value!.sendMessage).not.toHaveBeenCalled();
+      expect(sender.userInput.value).toEqual([[]]);
+    });
+
+    it('keeps the draft when steering is rejected', async () => {
+      const params = createParams();
+      params.chatHelper.value!.agent.isChatting.value = true;
+      params.chatHelper.value!.session.current.value = { sessionCode: 'session-1' } as any;
+      params.chatHelper.value!.agent.steerMessage = vi.fn().mockRejectedValue(new Error('closed'));
+      const sender = useMessageSender(params);
+      sender.userInput.value = 'correction';
+      await expect(sender.doSendMessage('correction')).rejects.toThrow('closed');
+      expect(sender.userInput.value).toBe('correction');
+      expect(params.chatBusinessManager.value!.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('does not erase a newer draft when steering finishes', async () => {
+      const params = createParams();
+      params.chatHelper.value!.session.current.value = { sessionCode: 'session-1' } as any;
+      params.chatHelper.value!.agent.isChatting.value = true;
+      let complete!: () => void;
+      params.chatHelper.value!.agent.steerMessage = vi.fn().mockReturnValue(
+        new Promise<void>(resolve => {
+          complete = resolve;
+        }),
+      );
+      const sender = useMessageSender(params);
+      sender.userInput.value = 'correction';
+      const sending = sender.doSendMessage('correction');
+      sender.userInput.value = 'new draft';
+      complete();
+      await sending;
+      expect(sender.userInput.value).toBe('new draft');
+    });
+
     it('should clear input and cite after sending', async () => {
       const params = createParams();
       (params.chatHelper.value!.session.current as any).value = { sessionCode: 'session-1' };
@@ -230,9 +275,7 @@ describe('useMessageSender', () => {
 
       const result = await handleUpload([new File(['pdf'], 'doc.pdf')]);
 
-      expect(result).toEqual([
-        expect.objectContaining({ id: 'files/doc.pdf', status: 'success' }),
-      ]);
+      expect(result).toEqual([expect.objectContaining({ id: 'files/doc.pdf', status: 'success' })]);
     });
 
     it('should return failed items without aborting the batch', async () => {
@@ -326,10 +369,7 @@ describe('useMessageSender', () => {
       await handleDeleteFile({ outputId: 'files/report.pdf', id: 'upload-id' });
 
       expect(params.chatHelper.value!.session.deletePvFile).toHaveBeenCalledTimes(1);
-      expect(params.chatHelper.value!.session.deletePvFile).toHaveBeenCalledWith(
-        'session-1',
-        'files/report.pdf',
-      );
+      expect(params.chatHelper.value!.session.deletePvFile).toHaveBeenCalledWith('session-1', 'files/report.pdf');
     });
 
     it('should fall back to id when outputId is missing', async () => {
@@ -339,10 +379,7 @@ describe('useMessageSender', () => {
 
       await handleDeleteFile({ id: 'files/report.pdf' });
 
-      expect(params.chatHelper.value!.session.deletePvFile).toHaveBeenCalledWith(
-        'session-1',
-        'files/report.pdf',
-      );
+      expect(params.chatHelper.value!.session.deletePvFile).toHaveBeenCalledWith('session-1', 'files/report.pdf');
     });
 
     it('should skip when path is missing', async () => {
@@ -408,10 +445,7 @@ describe('useMessageSender', () => {
       await uploadPromise;
 
       expect(params.chatHelper.value!.session.deletePvFile).toHaveBeenCalledTimes(1);
-      expect(params.chatHelper.value!.session.deletePvFile).toHaveBeenCalledWith(
-        'session-1',
-        'files/report.pdf',
-      );
+      expect(params.chatHelper.value!.session.deletePvFile).toHaveBeenCalledWith('session-1', 'files/report.pdf');
     });
 
     it('should only DELETE the cancelled file in a pending batch', async () => {
@@ -453,10 +487,7 @@ describe('useMessageSender', () => {
       await uploadPromise;
 
       expect(params.chatHelper.value!.session.deletePvFile).toHaveBeenCalledTimes(1);
-      expect(params.chatHelper.value!.session.deletePvFile).toHaveBeenCalledWith(
-        'session-1',
-        'files/gone.pdf',
-      );
+      expect(params.chatHelper.value!.session.deletePvFile).toHaveBeenCalledWith('session-1', 'files/gone.pdf');
     });
 
     it('should not DELETE when pending cancel then upload fails without path', async () => {

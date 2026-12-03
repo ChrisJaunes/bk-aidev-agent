@@ -6,6 +6,15 @@
     <div class="ai-input-attachment-before-send">
       <slot name="before-send" />
     </div>
+    <button
+      v-if="isStopState && allowSteering"
+      type="button"
+      class="steer-message-button"
+      :disabled="!!sendDisabledTip"
+      @click="emit('sendMessage')"
+    >
+      {{ t('引导') }}
+    </button>
     <slot name="send-icon">
       <div
         class="send-message-icon"
@@ -47,6 +56,7 @@
   import 'tippy.js/dist/tippy.css';
 
   const props = defineProps<{
+    allowSteering?: boolean;
     messageState?: MessageStatus;
     sendDisabledTip?: string;
     tippyOptions?: AITippyProps;
@@ -104,6 +114,16 @@
       justify-content: center;
       width: fit-content;
       height: 100%;
+    }
+
+    .steer-message-button {
+      flex-shrink: 0;
+      padding: 4px 8px;
+      color: #3a84ff;
+      cursor: pointer;
+      background: transparent;
+      border: 1px solid #3a84ff;
+      border-radius: 4px;
     }
 
     .send-message-icon {

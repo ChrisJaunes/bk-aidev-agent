@@ -7,6 +7,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from ag_ui.core import CustomEvent, EventType, RunErrorEvent, RunFinishedEvent
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import ToolException, tool
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph.message import add_messages
+from openai import RateLimitError
+
 from aidev_agent.config import settings
 from aidev_agent.core.ag_ui.aidev_agent import AidevAGUIAgent
 from aidev_agent.core.ag_ui.events import ExtendToolCallResultEvent
@@ -46,12 +53,6 @@ from aidev_agent.services.event_handlers.base import BaseSessionWriter
 from aidev_agent.services.messages_handler.streaming_helper import GeneratorStreamingHelper
 from aidev_agent.services.sandbox_pv_files import SandboxFileServerError
 from aidev_agent.utils.event import RunId
-from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.tools import ToolException, tool
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.graph.message import add_messages
-from openai import RateLimitError
 
 
 class _ConcreteWriter(BaseSessionWriter):
@@ -4448,3 +4449,78 @@ class TestInjectRoleSystem:
         )
         assert out[0].id == "role-system-preset"
         assert out[0].content == "新agent预设"
+
+
+@pytest.fixture(params=["tool", "model"])
+def steering_chat(monkeypatch, request):
+    started, release = threading.Event(), threading.Event()
+    model_inputs = []
+    original = MockChatModel._astream
+
+    async def record(self, messages, *args, **kwargs):
+        model_inputs.append(list(messages))
+        if request.param == "model" and len(model_inputs) == 1:
+            import asyncio
+
+            started.set()
+            assert await asyncio.to_thread(release.wait, 5)
+        async for chunk in original(self, messages, *args, **kwargs):
+            yield chunk
+
+    @tool
+    def blocked_work() -> str:
+        """Wait for the test to release this tool."""
+        started.set()
+        assert release.wait(5)
+        return "done"
+
+    monkeypatch.setattr(MockChatModel, "_astream", record)
+    model = MockChatModel(
+        mock_responses=[
+            MockResponse(tool_calls=[{"id": "work", "name": "blocked_work", "args": {}}]),
+            MockResponse(content="finished"),
+        ],
+        loop=False,
+    )
+    writer = _ConcreteWriter(session_code="steering-chat")
+    agent = ChatCompletionAgent(
+        chat_model=model,
+        checkpointer=MemorySaver(),
+        thread_id="steering-chat",
+        chat_history=[ChatPrompt(role="user", content="start")],
+        tools=[blocked_work],
+        event_handler=writer,
+    )
+    yield agent, started, release, model_inputs, writer
+    release.set()
+
+
+def test_streaming_chat_applies_steer_without_starting_another_run(steering_chat):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aidev_agent.services.messages_handler.control import control_run_id
+    from aidev_agent.services.messages_handler.factory import message_handler_factory
+
+    agent, started, release, inputs, writer = steering_chat
+    ready, identity = threading.Event(), []
+
+    def collect():
+        events = []
+        for chunk in agent.execute(ExecuteKwargs(stream=True)):
+            event = json.loads(chunk[6:])
+            events.append(event)
+            if event.get("name") == "run_input_status" and event["value"]["status"] == "ready":
+                identity.append(control_run_id(event["value"]["run_id"], event["value"]["generation"]))
+                ready.set()
+        return events
+
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(collect)
+        assert ready.wait(5) and started.wait(5)
+        message_handler_factory.get().publish_control("steering-chat", identity[0], "input", "focus on failures")
+        release.set()
+        events = result.result(timeout=10)
+    assert len([e for e in events if e["type"] == "RUN_STARTED"]) == 1
+    assert any("focus on failures" in str(m.content) for m in inputs[-1] if isinstance(m, HumanMessage))
+    assert len([e for e in events if e.get("name") == "run_input_status" and e["value"]["status"] == "applied"]) == 1
+    assert any(p["role"] == "user" and p["content"] == "focus on failures" for p in writer.created_contents)

@@ -17,6 +17,7 @@ from redis.exceptions import RedisError
 
 from .base import BaseMessageQueueHandler
 from .constants import EOD_CHUNK, EnvVarNames, QueueTTLConfig
+from .control import RedisControlMixin
 from .replay_buffer_mixin import ReplayBufferMixin
 from .telemetry import record_message_publish_metrics
 
@@ -24,7 +25,7 @@ logger = logging.getLogger(__name__)
 env = Env()
 
 
-class RedisMessageHandler(ReplayBufferMixin, BaseMessageQueueHandler):
+class RedisMessageHandler(RedisControlMixin, ReplayBufferMixin, BaseMessageQueueHandler):
     """使用 Redis Streams 保存会话事件并按游标增量回放。
 
     该实现仅依赖 Redis 6.2 的普通数据命令，不调用 ``INFO``、``CONFIG``、
@@ -351,6 +352,8 @@ class RedisMessageHandler(ReplayBufferMixin, BaseMessageQueueHandler):
                     token,
                     self._producer_lock_ttl_ms,
                 )
+                if renewed == 1:
+                    self.renew_control(thread_id, token)
                 with self._producer_lock_guard:
                     if renewed == 1:
                         self._producer_last_renewed[thread_id] = now

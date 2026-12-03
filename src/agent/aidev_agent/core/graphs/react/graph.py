@@ -52,6 +52,7 @@ from aidev_agent.core.graphs.react.skill_middleware import (
     _extract_local_params,
     _extract_paas_params,
 )
+from aidev_agent.core.graphs.react.steering import build_input_gate, has_steering_input, notify_input_applied
 from aidev_agent.core.graphs.react.team_middleware import TeamInfo, TeamPromptMiddleware
 from aidev_agent.core.graphs.react.tool_lazy_loading_middleware import ToolDirectoryMiddleware
 from aidev_agent.core.graphs.react.tool_loading_mode import (
@@ -659,6 +660,7 @@ class ReActAgentBuilder:
 
     def set_bkai_options(self, options: AgentExecutorKwargs) -> "ReActAgentBuilder":
         """将 BkAi 平台通用配置（AgentExecutorKwargs）映射到 builder 内部状态。"""
+        self._enable_steering = options.enable_steering
         self._ptc_settings = options.ptc_settings
         self._ptc_session_manager = options.ptc_session_manager
         if options.personal_memory_runtime is not None:
@@ -1498,14 +1500,30 @@ class ReActAgentBuilder:
         # 添加模型节点
         graph.add_node("model", model_node)
 
+        steering = getattr(self, "_enable_steering", False)
+        model_entry = "input_gate" if steering else "model"
+        model_exit = "after_model_gate" if steering else "model"
+        if steering:
+            graph.add_node("input_gate", build_input_gate())
+            graph.add_node("after_model_gate", build_input_gate(after_model=True))
+            graph.add_node("steer_notify", notify_input_applied)
+            graph.add_edge("input_gate", "steer_notify")
+            graph.add_edge("steer_notify", "model")
+            graph.add_edge("model", "after_model_gate")
+
+        def route_after_model(state):
+            if steering and has_steering_input(state):
+                return "steer_notify"
+            return self._should_continue(state)
+
         # 根据是否有知识库节点,连接不同的边
         if knowledge_node:
             # 有知识库: START → knowledge → model
             graph.add_edge(start_node, "knowledge")
-            graph.add_edge("knowledge", "model")
+            graph.add_edge("knowledge", model_entry)
         else:
             # 无知识库: START → model
-            graph.add_edge(start_node, "model")
+            graph.add_edge(start_node, model_entry)
 
         # 如果有工具，添加工具节点和条件路由
         if tool_node:
@@ -1513,19 +1531,23 @@ class ReActAgentBuilder:
             graph.add_node("tools", tool_node)
             # model → (should_continue) → pv_node / end
             graph.add_conditional_edges(
-                "model",
-                self._should_continue,
-                {
-                    "pv_node": "pv_node",
-                    "end": end_node,
-                },
+                model_exit,
+                route_after_model,
+                {"pv_node": "pv_node", "end": end_node, **({"steer_notify": "steer_notify"} if steering else {})},
             )
             # pv_node →(Send 分派)→ tools → model (形成 ReAct 循环)
             graph.add_conditional_edges("pv_node", self._make_dispatch_route(end_node))
-            graph.add_edge("tools", "model")
+            graph.add_edge("tools", model_entry)
         else:
             # 无工具时直接结束
-            graph.add_edge("model", end_node)
+            if steering:
+                graph.add_conditional_edges(
+                    model_exit,
+                    lambda state: "steer_notify" if has_steering_input(state) else "end",
+                    {"steer_notify": "steer_notify", "end": end_node},
+                )
+            else:
+                graph.add_edge("model", end_node)
 
         compile_graph = graph.compile(
             checkpointer=checkpointer,
@@ -1541,6 +1563,7 @@ class ReActAgentBuilder:
         cfg["configurable"] = {
             "debug": debug,
         }
+        cfg["configurable"]["steering_enabled"] = steering
         cfg["recursion_limit"] = 1000
         if callbacks:
             cfg["callbacks"] = callbacks

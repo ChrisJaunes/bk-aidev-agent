@@ -33,6 +33,7 @@ import {
 import type { JSONSchema4 } from 'json-schema';
 
 export enum CustomEventName {
+  RunInputStatus = 'run_input_status',
   ArtifactsGenerated = 'artifacts_generated',
   FlowAgentEnd = 'flow_agent_end',
   FlowAgentResult = 'flow_agent_result',
@@ -178,6 +179,7 @@ export interface ICustomEvent extends IBaseEvent {
   name: CustomEventName;
   type: EventType.Custom;
   value:
+    | { status: string; run_id: string; generation?: string; message_id?: string; input_id?: string; content?: string }
     | IArtifactsGeneratedCustomValue
     | IFlowAgentEndCustomValue
     | IFlowAgentResultCustomValue

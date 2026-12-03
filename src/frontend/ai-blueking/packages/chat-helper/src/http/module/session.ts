@@ -260,7 +260,18 @@ export const useSession = (fetchClient: FetchClient) => {
   const isResumeSession = (sessionCode: string, config?: IRequestConfig) =>
     fetchClient.get<boolean>(`session/${sessionCode}/is_resume/`, undefined, config);
 
+  const steerSession = (
+    sessionCode: string,
+    data: {
+      expected_run_id: string;
+      generation: string;
+      message_id: string;
+      content: string;
+    },
+  ) => fetchClient.post<{ status: string }>(`session/${sessionCode}/steer/`, data);
+
   return {
+    steerSession,
     clearSession,
     getSessions,
     plusSession,

@@ -14,11 +14,12 @@ import subprocess
 from unittest.mock import MagicMock
 
 import pytest
-from aidev_agent.core.ag_ui.agent import LangGraphAgent
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph, add_messages
 from typing_extensions import Annotated, TypedDict
+
+from aidev_agent.core.ag_ui.agent import LangGraphAgent
 
 # 读取 chat.py 源码（避免 import 触发 ag_ui 等不可用依赖）
 _CHAT_PY_PATH = os.path.join(os.path.dirname(__file__), "..", "..", "..", "aidev_agent", "services", "agent", "chat.py")
@@ -821,6 +822,13 @@ class TestStreamDurabilityExit:
 
         kwargs = agent.get_stream_kwargs(input={"messages": []}, config={"configurable": {"thread_id": "t"}})
         assert kwargs.get("durability") == "exit"
+
+    def test_get_stream_kwargs_uses_sync_for_active_steering(self):
+        agent = LangGraphAgent.__new__(LangGraphAgent)
+        agent.graph = MagicMock()
+        agent.graph.astream_events = lambda **kwargs: None
+        config = {"configurable": {"thread_id": "t", "_steering_run": object()}}
+        assert agent.get_stream_kwargs(input={"messages": []}, config=config)["durability"] == "sync"
 
     def test_get_stream_kwargs_skips_durability_when_unsupported(self):
         """旧版 langgraph 无 durability/kwargs 能力时不应注入，避免 TypeError。"""
