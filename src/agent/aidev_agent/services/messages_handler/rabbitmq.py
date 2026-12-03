@@ -14,9 +14,11 @@ from urllib.parse import quote
 
 import pika
 from environs import Env
+from pika.exceptions import UnroutableError
 
 from .base import BaseMessageQueueHandler, ConsumerPreemptedError, QueueTTLConfig
 from .constants import EOD_CHUNK, QueueNamePrefixes
+from .control import MAX_INPUTS, ControlInbox, ControlInputError, encode_input
 from .replay_buffer_mixin import ReplayBufferMixin
 from .telemetry import record_message_publish_metrics
 
@@ -61,6 +63,78 @@ def configure_amqp_client_logging() -> None:
             pika_logger.addFilter(_PikaExpectedDisconnectFilter())
         logging.getLogger("rstream").setLevel(logging.WARNING)
         _AMQP_CLIENT_LOGGING_CONFIGURED = True
+
+
+class RabbitMQControlMixin:
+    """Reuse the producer's exclusive queue, serialized with its heartbeat I/O."""
+
+    def open_control(self, thread_id: str, run_id: str) -> None:
+        with self._producer_lock_io_lock:
+            if thread_id not in self._producer_lock_connections:
+                raise ControlInputError("NO_PRODUCER_OWNERSHIP")
+            self.__dict__.setdefault("_control_inboxes", {})[thread_id] = ControlInbox(run_id)
+
+    def publish_current_control(
+        self, thread_id: str, message_id: str, content: str, *, configuration: dict | None = None
+    ) -> str:
+        # The exclusive queue belongs to the producer active at broker routing time.
+        return self.publish_control(thread_id, "$current", message_id, content, configuration=configuration)
+
+    def publish_control(
+        self, thread_id: str, run_id: str, message_id: str, content: str, *, configuration: dict | None = None
+    ) -> str:
+        payload = encode_input(run_id, message_id, content, configuration=configuration)
+        try:
+            with self._with_channel() as channel:
+                channel.confirm_delivery()
+                channel.basic_publish(
+                    exchange="",
+                    routing_key=self._get_producer_lock_queue_name(thread_id),
+                    body=payload.encode(),
+                    mandatory=True,
+                )
+        except UnroutableError as exc:
+            raise ControlInputError("NO_ACTIVE_RUN") from exc
+        return "published"
+
+    def drain_control(self, thread_id: str, run_id: str, *, close: bool = False) -> list[dict]:
+        with self._producer_lock_io_lock:
+            connection = self._producer_lock_connections.get(thread_id)
+            inbox = self.__dict__.get("_control_inboxes", {}).get(thread_id)
+            if connection is None or inbox is None or inbox.run_id != run_id:
+                raise ControlInputError("NO_ACTIVE_RUN")
+            channel = connection.channel()
+            try:
+                for _ in range(MAX_INPUTS):
+                    method, _, body = channel.basic_get(self._get_producer_lock_queue_name(thread_id), auto_ack=True)
+                    if method is None:
+                        break
+                    try:
+                        value = json.loads(body)
+                        if not isinstance(value, dict):
+                            continue
+                        if value.get("run_id") == "$current":
+                            value["run_id"] = inbox.run_id
+                        inbox.publish(
+                            encode_input(
+                                value["run_id"],
+                                value["message_id"],
+                                value["content"],
+                                configuration=value.get("configuration"),
+                            )
+                        )
+                    except (ValueError, KeyError, TypeError):
+                        # A stale run must never be injected into the current run.
+                        continue
+                return inbox.drain(close=close)
+            finally:
+                channel.close()
+
+    def release_control(self, thread_id: str, run_id: str) -> None:
+        with self._producer_lock_io_lock:
+            inboxes = self.__dict__.get("_control_inboxes", {})
+            if thread_id in inboxes and inboxes[thread_id].run_id == run_id:
+                del inboxes[thread_id]
 
 
 class _RabbitMQConsumerMixin:
@@ -1256,7 +1330,7 @@ class RabbitMQConnectionPool:
             return self._created_count
 
 
-class RabbitMQMessageHandler(_RabbitMQConsumerMixin, ReplayBufferMixin, BaseMessageQueueHandler):
+class RabbitMQMessageHandler(RabbitMQControlMixin, _RabbitMQConsumerMixin, ReplayBufferMixin, BaseMessageQueueHandler):
     """基于RabbitMQ的消息处理器（多进程版本）
 
     使用 RabbitMQ 作为远端存储，支持分布式场景下的流式消息处理。

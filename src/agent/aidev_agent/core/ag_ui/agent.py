@@ -837,6 +837,22 @@ class LangGraphAgent:
             self.messages_in_process[self.active_run["id"]] = None
 
     async def _handle_on_custom_event(self, event: Any) -> AsyncGenerator[BaseEvent, None]:
+        if event["name"] == CustomEventNames.OnUserMessage:
+            data = event["data"]
+            message = data["message"]
+            yield TextMessageStartEvent(message_id=message["id"], role="user", raw_event=event)
+            yield TextMessageContentEvent(message_id=message["id"], delta=message["content"], raw_event=event)
+            yield TextMessageEndEvent(message_id=message["id"], raw_event=event)
+            yield CustomEvent(
+                name="run_input_status",
+                value={
+                    "status": "persisted",
+                    "message_id": message["id"],
+                    "input_id": data["input_id"],
+                    "run_id": data["run_id"],
+                },
+            )
+            return
         # 如果接收到 front_end_display 标识位的信息，则更新 front_end_display
         custom_data = event.get("data", {})
         if isinstance(custom_data, dict) and "front_end_display" in custom_data:
