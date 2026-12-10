@@ -267,7 +267,8 @@ class WorkspaceSandboxExecutor:
         quoted_payload = shlex.quote(encoded)
         return "\n".join(
             [
-                f'ROOT="${{STORAGE_PATH:-{storage_path}}}/agent"',
+                f'ROOT="${{STORAGE_PATH:-{storage_path}}}"',
+                'ROOT="${ROOT%/}/agent"',
                 'case "$ROOT" in /*) ;; *) exit 91 ;; esac',
                 f"SCRIPT={quoted_script}",
                 'case "$SCRIPT" in /*) exit 90 ;; esac',

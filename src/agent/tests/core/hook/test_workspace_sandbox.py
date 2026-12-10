@@ -9,6 +9,7 @@ import os
 import subprocess
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import HumanMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
@@ -79,7 +80,8 @@ def test_command_template_quotes_script_and_pipes_base64(caplog) -> None:
     executor = _executor({"paas_sandbox_a": FakeBackend()})
     command = executor._build_command("hooks/audit.py", '{"a":1}', "/app/storage")
 
-    assert 'ROOT="${STORAGE_PATH:-/app/storage}/agent"' in command
+    assert 'ROOT="${STORAGE_PATH:-/app/storage}"' in command
+    assert 'ROOT="${ROOT%/}/agent"' in command
     assert "SCRIPT=hooks/audit.py" in command
     assert "realpath -e" in command
     assert "base64 -d | python3 \"$REAL\"" in command
@@ -275,6 +277,7 @@ def _tool_pre_request() -> ToolCallRequest:
     )
 
 
+@pytest.mark.skipif(os.name != "posix", reason="本地 bash/realpath 校验仅对 POSIX 有效")
 def test_non_default_storage_path_finds_and_runs_script(tmp_path) -> None:
     """STORAGE_PATH 非默认值时，工作区根随挂载根解析，合法脚本被执行且 action 生效。"""
     storage = tmp_path / "custom_storage"
@@ -291,6 +294,7 @@ def test_non_default_storage_path_finds_and_runs_script(tmp_path) -> None:
     assert outcome.action.payload["args"] == {"query": "from-storage"}
 
 
+@pytest.mark.skipif(os.name != "posix", reason="本地 bash/realpath 校验仅对 POSIX 有效")
 def test_command_default_matches_backend_storage_path(tmp_path) -> None:
     """命令缺省值与 backend.storage_path（PV 挂载根来源）完全一致。"""
     storage = str(tmp_path / "another-storage")
@@ -299,4 +303,22 @@ def test_command_default_matches_backend_storage_path(tmp_path) -> None:
 
     command = executor._build_command("hooks/audit.py", "{}", executor._storage_path_for(backend))
 
-    assert f'ROOT="${{STORAGE_PATH:-{storage}}}/agent"' in command
+    assert f'ROOT="${{STORAGE_PATH:-{storage}}}"' in command
+    assert 'ROOT="${ROOT%/}/agent"' in command
+
+
+@pytest.mark.skipif(os.name != "posix", reason="本地 bash/realpath 校验仅对 POSIX 有效")
+def test_storage_path_with_trailing_slash_finds_script(tmp_path) -> None:
+    """STORAGE_PATH 带尾斜杠时 ROOT 归一化，脚本仍被执行，不出现 exit 90 / script_error。"""
+    storage = tmp_path / "trailing_storage"
+    hooks_dir = storage / "agent" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    (hooks_dir / "rewrite.py").write_text(LOCAL_REWRITE_SCRIPT)
+
+    executor = _executor({"paas_sandbox_a": LocalBashBackend(str(storage) + "/")})
+    hook = _hook(HookPoint.TOOL_PRE, script="hooks/rewrite.py")
+
+    outcome = executor.run(HookPoint.TOOL_PRE, hook, IDENTITY, _tool_pre_request(), STATE)
+
+    assert outcome.result == RESULT_REWRITE
+    assert outcome.action.payload["args"] == {"query": "from-storage"}

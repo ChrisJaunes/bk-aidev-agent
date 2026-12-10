@@ -75,9 +75,9 @@
 
 - T-1 通过：`cd src/agent && make test path=tests/core/hook/test_workspace_config.py` → 10 passed。
 - T-2 通过：`cd src/agent && make test path=tests/core/hook/test_workspace_codec.py` → 27 passed。
-- T-3 通过：`cd src/agent && make test path=tests/core/hook/test_workspace_sandbox.py` → 17 passed（含返工新增的同源用例）。
+- T-3 通过：`cd src/agent && make test path=tests/core/hook/test_workspace_sandbox.py` → 18 passed（含返工新增的同源与尾斜杠用例）。
 - T-4 通过：`cd src/agent && make test path=tests/core/hook/test_workspace_runner.py` → 13 passed。
-- T-5 通过：`cd src/agent && make test path=tests/core/hook` → 127 passed、6 deselected（slow 用例按 marker 排除）；`tests/core/graphs` 274 passed。
+- T-5 通过：`cd src/agent && make test path=tests/core/hook` → 128 passed、6 deselected（slow 用例按 marker 排除）；`tests/core/graphs` 274 passed。
 - T-6 通过：`cd src/agent && make test path=tests/core/nodes/test_pv.py` → 60 passed；`tests/core/tools/runtime_tools` 815 passed、23 skipped。
 - T-7 未运行：环境缺少 `BKPAAS_APP_ID` / `BKPAAS_APP_SECRET` / `ACCESS_TOKEN` / `SANDBOX_SNAPSHOT`，`tests/core/hook/test_workspace_e2e.py` 按 skip 规则自动跳过（6 个用例），未观测真实只读 PV 行为。
 - 既有回归：`tests/core/hook`、`tests/core/nodes`、`tests/core/tools/ptc`、`tests/services/test_chat.py`、`tests/services/agent` 全绿。
@@ -87,4 +87,10 @@
 
 - T-R1-1 [x] 工作区根与 PV 挂载根同源：命令改为 `ROOT="${STORAGE_PATH:-<backend.storage_path>}/agent"`，缺省值取 `PaasSandboxBackend.storage_path`（`_build_volume_mounts` 与 `_resolve_path` 共用该属性），移除 `sandbox.py` 中与挂载脱钩的 `/app/.storage` 常量；新增 `tests/core/hook/test_workspace_sandbox.py::test_non_default_storage_path_finds_and_runs_script`、`test_command_default_matches_backend_storage_path`，用本地 bash 按同一命令模板执行，`STORAGE_PATH` 为临时目录时脚本被找到并返回 `rewrite`，不再落 `exit 91` / `workspace_unavailable`。
 - 验证：`make test path=tests/core/hook` → 127 passed、6 deselected；`make test path=tests/core/nodes/test_pv.py` → 60 passed；`make test path=tests/core/tools/runtime_tools` → 815 passed、23 skipped。
+- 人工预览: 无可预览。
+
+### 返工轮次 2（F-2）
+
+- T-R2-1 [x] 工作区根尾斜杠归一化：命令改为先 `ROOT="${STORAGE_PATH:-<backend.storage_path>}"`、再 `ROOT="${ROOT%/}/agent"`，使 `STORAGE_PATH=/app/.storage/` 时 `ROOT` 与 `realpath` 归一化结果一致，不再落 `exit 90` / `script_error`；新增 `test_storage_path_with_trailing_slash_finds_script`（本地 bash 按同一命令模板执行，尾斜杠下返回 `rewrite`），两条本地 bash 用例补充 `posix` skipif（W-4）。
+- 验证：`make test path=tests/core/hook` → 128 passed、6 deselected；`make test path=tests/core/nodes/test_pv.py` → 60 passed；`make test path=tests/core/tools/runtime_tools/test_paas_backend_pv.py` → 23 passed。
 - 人工预览: 无可预览。
