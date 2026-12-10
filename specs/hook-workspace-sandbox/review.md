@@ -1,56 +1,37 @@
 # 代码评审
 
 ## 最新结论
-- 结论: 需要返工
-- 评审版本: e6a956b106fb096882ce9dffa403b93ee0de8817
+- 结论: 通过，但有改进建议
+- 评审版本: e54ecfe016ade30b58ebaeaa4fefbb86e4598412
 
 ### 阻塞项
-
-**F-2 命令对 `$STORAGE_PATH` 未做归一化：带尾斜杠时 `case "$REAL" in "$ROOT"/*)` 必然失配，全部 hook 归为 `script_error` 静默跳过**
-
-- 证据：
-  - `core/hook/workspace/sandbox.py:270` 生成 `ROOT="${STORAGE_PATH:-<backend.storage_path>}/agent"`，后续为 `case "$REAL" in "$ROOT"/*) ;; *) exit 90 ;; esac`。`ROOT` 直接取沙箱环境变量原值，未去尾斜杠；`REAL` 则由 `realpath -e` 归一化。`STORAGE_PATH=/app/.storage/` 时 `ROOT=/app/.storage//agent`、`REAL=/app/.storage/agent/hooks/x.py`，shell 模式匹配不做路径归一化，失配 → `exit 90`。
-  - 带尾斜杠的取值在仓库文档里就是常态：`docs/paas_sandbox_readonly_mount.md:413`、`docs/scripts/paas_sandbox_readonly_live.py:88` 的示例均为 `"STORAGE_PATH": "/app/.storage/"`；`PaasSandboxBackend.storage_path`（`paas_backend.py:359-361`）自身 `rstrip("/")`，说明该情况本应被处理，但 shell 侧没有对应处理。
-  - 本地按 `sandbox.py` 生成的命令原样执行同一份脚本：`STORAGE_PATH=<ws>` → 输出 `{"action":"allow"}`、exit 0；`STORAGE_PATH=<ws>/` → exit 90；不设置该变量（走缺省值）→ exit 0。
-- 影响：`exit 90` 被映射为 `script_error`（`sandbox.py:186-192`），按 REQ-8 fail-open 跳过该 hook。在文档给出的 `STORAGE_PATH=/app/.storage/` 配置下 6 个点位一次也不执行，只在日志留下「script path rejected」，与 F-1 属同类静默整体失效，且该问题由本轮 F-1 修复引入（上一版为常量 `/app/.storage/agent`，无此失配）。
-- 修复后可判定标准：
-  1. 命令内拼接 `/agent` 前对工作区根做归一化（如先 `ROOT="${STORAGE_PATH:-<backend.storage_path>}"`、再 `ROOT="${ROOT%/}/agent"`），使 `STORAGE_PATH` 带或不带尾斜杠时 `ROOT` 都等于挂载根；
-  2. 新增不依赖 PaaS 的用例：`STORAGE_PATH=<dir>/`（带尾斜杠）时合法脚本仍被执行、`action` 生效，不得出现 `exit 90` / `script_error`；
-  3. `tests/core/hook` 全量回归保持全绿。
+无。前两轮的 F-1（工作区根硬编码 `/app/.storage`）与 F-2（`$STORAGE_PATH` 带尾斜杠导致 `case "$REAL" in "$ROOT"/*)` 失配）均已在本轮版本中消除。
 
 ### 改进建议
 - W-1 `sandbox.py:117-126` 的 `run()` 对每次调用无条件写一条结构化日志。运行时或工作区不可用、整点位跳过时每个 hook 仍各写一条，与 REQ-3「全部工作区 hook 跳过，每轮最多记一条 warning，不逐 hook 刷日志」的口径有偏差；建议跳过路径只保留 `_warn_once`。
-- W-2 T-7 真实只读 PV 端到端验收（ACC-15 / ACC-18）仍未执行，`tasks.md` 也未勾选；建议在具备 `BKPAAS_APP_ID` / `BKPAAS_APP_SECRET` / `ACCESS_TOKEN` / `SANDBOX_SNAPSHOT` 的环境补跑 `test_workspace_e2e.py -m slow` 并回填记录。本轮 F-2 正是只有真实链路或等价 shell 级用例才能暴露的问题。
+- W-2 T-7 真实只读 PV 端到端验收（ACC-15 / ACC-18）仍未执行，`tasks.md` 也未勾选；建议在具备 `BKPAAS_APP_ID` / `BKPAAS_APP_SECRET` / `ACCESS_TOKEN` / `SANDBOX_SNAPSHOT` 的环境补跑 `test_workspace_e2e.py -m slow` 并回填记录。本变更两轮阻塞项都是路径类问题，真实链路仍是剩余风险最高的验证缺口。
 - W-3 `turn_end` 返回 `deny` 时 `handlers.py:105-110` 抛 `HookAbort`，与 REQ-6 一致，但与 ACC-11「`turn_end` 返回值一律忽略」及方案 §8 冲突；建议在规格中明确该点位语义。
-- W-4 本轮新增两条用例在 Windows 上失败（`_storage_path_for` 的 `_SAFE_STORAGE_PATH` 只收 POSIX 绝对路径，`tmp_path` 为 `C:\...` 时返回空）。该用例依赖 `bash`/`realpath`，只对 POSIX 有意义，不构成产品缺陷；建议加 `pytest.mark.skipif(os.name != "posix")` 或归一化路径，避免非 Linux 主机无法跑绿。
+- W-4 归一化只去掉一层尾斜杠：`STORAGE_PATH=/x//` 时 `ROOT=/x//agent` 仍与 `realpath` 结果失配（本地实测 exit 90），而挂载侧 `PaasSandboxBackend.storage_path` 的 `rstrip("/")` 会去掉全部尾斜杠。实际配置不会出现双尾斜杠，故不阻塞；若要彻底一致，可改为循环去尾斜杠或 `ROOT="$(printf %s "$ROOT" | sed 's:/*$::')/agent"`。
 
 <details>
 <summary>自动校验信息</summary>
 
 ```spec_verdict
 {
-  "verdict": "REWORK",
+  "verdict": "PASS_WITH_WARNING",
   "change_name": "hook-workspace-sandbox",
-  "iteration": 2,
-  "reviewed_sha": "e6a956b106fb096882ce9dffa403b93ee0de8817",
-  "blocking": [
-    {
-      "id": "F-2",
-      "severity": "correctness",
-      "requirement_ids": ["REQ-2", "REQ-8"],
-      "evidence": "sandbox.py:266-271 ROOT 取 $STORAGE_PATH 原值未去尾斜杠，case \"$REAL\" in \"$ROOT\"/* 与 realpath 归一化结果失配；本地实测 STORAGE_PATH=<ws> exit 0、STORAGE_PATH=<ws>/ exit 90；docs/paas_sandbox_readonly_mount.md:413 与 docs/scripts/paas_sandbox_readonly_live.py:88 示例即为 /app/.storage/；paas_backend.storage_path 自身 rstrip('/')",
-      "acceptance": "拼接 /agent 前归一化 ROOT 的尾斜杠；新增 STORAGE_PATH 带尾斜杠时合法脚本仍生效的用例（无 exit 90 / script_error）；tests/core/hook 全绿"
-    }
-  ],
+  "iteration": 3,
+  "reviewed_sha": "e54ecfe016ade30b58ebaeaa4fefbb86e4598412",
+  "blocking": [],
   "warnings": [
     {
       "id": "W-1",
-      "evidence": "sandbox.py:118-128 每次 run 无条件写结构化日志，跳过场景逐 hook 各一条",
+      "evidence": "sandbox.py:117-126 每次 run 无条件写结构化日志，跳过场景逐 hook 各一条，与 REQ-3 每轮最多一条 warning 的口径偏差",
       "suggestion": "跳过路径只保留 _warn_once"
     },
     {
       "id": "W-2",
-      "evidence": "tasks.md T-7 未勾选；test_workspace_e2e.py 因缺 PaaS 凭据整文件 skip",
+      "evidence": "tasks.md T-7 未勾选；test_workspace_e2e.py 因缺 BKPAAS_APP_ID/BKPAAS_APP_SECRET/ACCESS_TOKEN/SANDBOX_SNAPSHOT 整文件 skip",
       "suggestion": "具备凭据与沙箱镜像的环境补跑 -m slow 并回填"
     },
     {
@@ -60,8 +41,8 @@
     },
     {
       "id": "W-4",
-      "evidence": "新增 test_non_default_storage_path_finds_and_runs_script / test_command_default_matches_backend_storage_path 在 Windows 失败（C:\\ 路径被 _SAFE_STORAGE_PATH 拒绝）",
-      "suggestion": "加 skipif(os.name != 'posix') 或归一化路径；不影响 Linux 目标平台"
+      "evidence": "本地实测 STORAGE_PATH=/tmp/wst4// 时命令 exit 90；${ROOT%/} 只去一层尾斜杠，paas_backend.storage_path 用 rstrip 去全部",
+      "suggestion": "如需完全一致，改为循环去尾斜杠"
     }
   ]
 }
@@ -86,3 +67,13 @@
 - 约定验证：本轮在本机 Linux 实际执行 `python -m pytest -c pyproject.toml tests/core/hook -m "not slow"` → **127 passed、6 deselected**；`tests/core/nodes/test_pv.py` + `tests/core/tools/runtime_tools/test_paas_backend_pv.py` → **83 passed**，与交付记录一致，未发现约定验证失败。测试节点报告的 2 条 Windows 失败在本机 Linux 不复现，且该用例依赖 `bash`/`realpath`，仅列 W-4。
 - 改进建议延续：W-1（跳过路径逐 hook 日志）、W-2（T-7 真实只读 PV E2E 仍缺证据）、W-3（`turn_end` deny 口径）均未处理，按规则不作为返工理由。
 - 结论：F-1 验收通过，F-2 构成新的 correctness 阻塞项，整体判定 `REWORK`。
+
+## 第 3 轮
+
+- 评审范围：`e54ecfe0` 相对上一轮评审版本 `b59495e9` 的增量（3 文件，+34/-5）：`workspace/sandbox.py`、`tests/core/hook/test_workspace_sandbox.py`、`tasks.md`。远端 SHA 经 `git ls-remote` 校验为 `e54ecfe0`，与代码实现交付一致；`spec.md`（`185935d9..HEAD`）与 `plan.md`（`7d07c802..HEAD`）仍无改动。
+- F-2 复核：已修复。命令改为先 `ROOT="${STORAGE_PATH:-<backend.storage_path>}"`、再 `ROOT="${ROOT%/}/agent"`，尾斜杠在拼接前被归一化；新增 `test_storage_path_with_trailing_slash_finds_script`，并给三条依赖本地 bash 的用例补 `pytest.mark.skipif(os.name != "posix")`（W-4 已处理）。
+- 独立取证（命令层）：按 `_build_command` 现版本原样执行同一份脚本，`STORAGE_PATH=<ws>`、`STORAGE_PATH=<ws>/`、不设置该变量三种情况均输出 `rewrite`、exit 0；`hooks/../hooks/ok.py` 仍被拒为 exit 90，路径逃逸防护未被归一化削弱。
+- 独立取证（测试层）：本机 Linux 实跑 `tests/core/hook -m "not slow"` → **128 passed、6 deselected**；`tests/core/nodes` + `tests/core/tools/ptc` → **887 passed、31 deselected、1 xfailed**；`tests/core/nodes/test_pv.py` + `tests/core/tools/runtime_tools/test_paas_backend_pv.py` + `tests/core/hook/test_workspace_sandbox.py` → **101 passed**。约定验证无失败。
+- 上游口径说明：测试节点最新交付中的 UI E2E（模板实例化 + 浏览器输入）与本节点评审对象不同；其引用的 SDK 侧 FAIL 报告针对上一版本 `e6a956b1`，该版本的 Windows 失败用例本轮已被 `skipif` 处理，故不构成本轮阻塞。
+- 遗留：T-7 真实只读 PV E2E 仍因缺 PaaS 凭据 skip（W-2），W-1/W-3 口径建议未改，W-4 新增双尾斜杠的极端情形。均不作为返工理由。
+- 结论：F-1、F-2 均验收通过，本轮未发现正确性、安全或数据阻塞项，判定 `PASS_WITH_WARNING`。
