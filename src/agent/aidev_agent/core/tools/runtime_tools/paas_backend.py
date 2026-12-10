@@ -356,6 +356,11 @@ class PaasSandboxBackend(RuntimeBackend):
         return self._sandbox_id
 
     @property
+    def storage_path(self) -> str:
+        """沙箱内存储根（``STORAGE_PATH``），PV 挂载根与路径解析的唯一来源。"""
+        return str(self._env_vars.get("STORAGE_PATH") or "/app/storage").rstrip("/")
+
+    @property
     def extra_sensitive_values(self) -> list[str]:
         """该 backend 需额外脱敏的值列表（来自 envs_mask 指定的 env 变量值）。"""
         return self._extra_sensitive_values
@@ -600,7 +605,8 @@ class PaasSandboxBackend(RuntimeBackend):
         mount_path 为相对路径，实际挂载位置 = STORAGE_PATH + "/" + mount_path
         """
         pv_list = (state or {}).get("runtime_paas_sbx_pv", [])
-        storage_path = self._env_vars.get("STORAGE_PATH", "/app/storage")
+        # 挂载根与沙箱内命令共用 storage_path 属性，避免两处默认值漂移
+        storage_path = self.storage_path
         mounts = []
         for pv in pv_list:
             if pv.get("type") == "paas-sbx-pv":
@@ -654,7 +660,7 @@ class PaasSandboxBackend(RuntimeBackend):
         在每个公开方法入口处调用，确保后续所有操作（shell 命令和 HTTP API）
         都只看到绝对路径。
         """
-        storage_path = str(self._env_vars.get("STORAGE_PATH") or "/app/storage").rstrip("/")
+        storage_path = self.storage_path
         resolved: str | None = None
         for prefix in ("$STORAGE_PATH", "${STORAGE_PATH}"):
             if path == prefix:

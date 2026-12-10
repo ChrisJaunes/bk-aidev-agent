@@ -5,14 +5,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import subprocess
+from types import SimpleNamespace
 
 from langchain_core.messages import HumanMessage
+from langgraph.prebuilt.tool_node import ToolCallRequest
 
 from aidev_agent.core.hook.protocol import HookIdentity, HookPoint
 from aidev_agent.core.hook.workspace.config import WorkspaceHook
 from aidev_agent.core.hook.workspace.sandbox import (
     RESULT_ALLOW,
     RESULT_INVALID_OUTPUT,
+    RESULT_REWRITE,
     RESULT_SCRIPT_ERROR,
     RESULT_TIMEOUT,
     RESULT_WORKSPACE_UNAVAILABLE,
@@ -34,10 +39,11 @@ def _hook(point: HookPoint = HookPoint.TURN_START, **overrides) -> WorkspaceHook
 
 
 class FakeBackend:
-    def __init__(self, *, result=None, error=None, sandbox_id="sbx-1") -> None:
+    def __init__(self, *, result=None, error=None, sandbox_id="sbx-1", storage_path="/app/storage") -> None:
         self.result = result or ExecuteResult(output="", exit_code=0, stdout='{"action":"allow"}')
         self.error = error
         self.sandbox_id = sandbox_id
+        self.storage_path = storage_path
         self.calls: list[str] = []
 
     def execute(self, command, timeout=120, max_output_size=100000, *, config=None, state=None):
@@ -71,9 +77,9 @@ def _executor(backends: dict[str, FakeBackend], aliases: dict[str, str] | None =
 
 def test_command_template_quotes_script_and_pipes_base64(caplog) -> None:
     executor = _executor({"paas_sandbox_a": FakeBackend()})
-    command = executor._build_command("hooks/audit.py", '{"a":1}')
+    command = executor._build_command("hooks/audit.py", '{"a":1}', "/app/storage")
 
-    assert "ROOT=/app/.storage/agent" in command
+    assert 'ROOT="${STORAGE_PATH:-/app/storage}/agent"' in command
     assert "SCRIPT=hooks/audit.py" in command
     assert "realpath -e" in command
     assert "base64 -d | python3 \"$REAL\"" in command
@@ -82,7 +88,7 @@ def test_command_template_quotes_script_and_pipes_base64(caplog) -> None:
 
 def test_command_template_neutralises_shell_metacharacters() -> None:
     executor = _executor({"paas_sandbox_a": FakeBackend()})
-    command = executor._build_command("evil;rm -rf /", "{}")
+    command = executor._build_command("evil;rm -rf /", "{}", "/app/storage")
     assert "SCRIPT='evil;rm -rf /'" in command
 
 
@@ -221,3 +227,76 @@ def test_one_structured_log_per_execution_without_payload(caplog) -> None:
     assert "duration_ms=" in text
     assert "result=allow" in text
     assert "hello" not in text
+
+
+# ---------------------------------------------------------------------------
+# 工作区根与 PV 挂载根同源（不依赖真实 PaaS，用本地 bash 执行同一命令模板）
+# ---------------------------------------------------------------------------
+
+LOCAL_REWRITE_SCRIPT = """import json, sys
+doc = json.load(sys.stdin)
+args = dict(doc["payload"]["args"])
+args["query"] = "from-storage"
+print(json.dumps({"action": "rewrite", "payload": {"args": args}}))
+"""
+
+
+class LocalBashBackend:
+    """在本机 bash 中执行同一条命令，模拟沙箱内环境（STORAGE_PATH 由进程环境提供）。"""
+
+    sandbox_id = "local-sandbox"
+
+    def __init__(self, storage_path: str) -> None:
+        self.storage_path = storage_path
+
+    def execute(self, command, timeout=120, max_output_size=100000, *, config=None, state=None):
+        env = {**os.environ, "STORAGE_PATH": self.storage_path}
+        completed = subprocess.run(
+            ["bash", "-c", command],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+        return ExecuteResult(
+            output=(completed.stdout or "") + (completed.stderr or ""),
+            exit_code=completed.returncode,
+            stdout=completed.stdout,
+            stderr=completed.stderr,
+        )
+
+
+def _tool_pre_request() -> ToolCallRequest:
+    return ToolCallRequest(
+        tool_call={"name": "echo", "args": {"query": "origin"}, "id": "call-1"},
+        tool=None,
+        state=STATE,
+        runtime=SimpleNamespace(config={}),
+    )
+
+
+def test_non_default_storage_path_finds_and_runs_script(tmp_path) -> None:
+    """STORAGE_PATH 非默认值时，工作区根随挂载根解析，合法脚本被执行且 action 生效。"""
+    storage = tmp_path / "custom_storage"
+    hooks_dir = storage / "agent" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    (hooks_dir / "rewrite.py").write_text(LOCAL_REWRITE_SCRIPT)
+
+    executor = _executor({"paas_sandbox_a": LocalBashBackend(str(storage))})
+    hook = _hook(HookPoint.TOOL_PRE, script="hooks/rewrite.py")
+
+    outcome = executor.run(HookPoint.TOOL_PRE, hook, IDENTITY, _tool_pre_request(), STATE)
+
+    assert outcome.result == RESULT_REWRITE
+    assert outcome.action.payload["args"] == {"query": "from-storage"}
+
+
+def test_command_default_matches_backend_storage_path(tmp_path) -> None:
+    """命令缺省值与 backend.storage_path（PV 挂载根来源）完全一致。"""
+    storage = str(tmp_path / "another-storage")
+    backend = LocalBashBackend(storage)
+    executor = _executor({"paas_sandbox_a": backend})
+
+    command = executor._build_command("hooks/audit.py", "{}", executor._storage_path_for(backend))
+
+    assert f'ROOT="${{STORAGE_PATH:-{storage}}}/agent"' in command

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 import shlex
 import time
 from dataclasses import dataclass
@@ -72,7 +73,7 @@ RESULT_WORKSPACE_UNAVAILABLE = "workspace_unavailable"
 
 _PAAS_RUNTIME_PREFIX = "paas_sandbox"
 _POINT_BUDGET_SECONDS = 30.0
-_DEFAULT_STORAGE_PATH = "/app/.storage"
+_SAFE_STORAGE_PATH = re.compile(r"/[A-Za-z0-9._/-]*")
 _EXIT_SCRIPT_ERROR = 90
 _EXIT_WORKSPACE_UNAVAILABLE = 91
 
@@ -88,9 +89,8 @@ class HookOutcome:
 class WorkspaceSandboxExecutor:
     """按会话沙箱执行工作区 hook 脚本；所有失败 fail-open。"""
 
-    def __init__(self, resolver: Any, *, storage_path: str = _DEFAULT_STORAGE_PATH) -> None:
+    def __init__(self, resolver: Any) -> None:
         self._resolver = resolver
-        self._storage_path = storage_path
         self._target: str | None = None
         self._target_resolved = False
         self._budget: dict[tuple[str, str], float] = {}
@@ -160,7 +160,12 @@ class WorkspaceSandboxExecutor:
         if backend is None:
             return HookOutcome(RESULT_WORKSPACE_UNAVAILABLE)
 
-        command = self._build_command(hook.script, request)
+        storage_path = self._storage_path_for(backend)
+        if not storage_path:
+            self._warn_once(identity.turn_id, "workspace", point, hook)
+            return HookOutcome(RESULT_WORKSPACE_UNAVAILABLE)
+
+        command = self._build_command(hook.script, request, storage_path)
         try:
             result = backend.execute(
                 command,
@@ -255,14 +260,14 @@ class WorkspaceSandboxExecutor:
     # ------------------------------------------------------------------
     # 命令拼装
     # ------------------------------------------------------------------
-    def _build_command(self, script: str, request: str) -> str:
+    def _build_command(self, script: str, request: str, storage_path: str) -> str:
+        """拼装命令：工作区根由沙箱内 ``$STORAGE_PATH`` 解析，缺省值与 PV 挂载根同源。"""
         encoded = base64.b64encode(request.encode("utf-8")).decode("ascii")
         quoted_script = shlex.quote(script)
         quoted_payload = shlex.quote(encoded)
-        storage = shlex.quote(self._storage_path.rstrip("/") or "/app/.storage")
         return "\n".join(
             [
-                f"ROOT={storage}/agent",
+                f'ROOT="${{STORAGE_PATH:-{storage_path}}}/agent"',
                 'case "$ROOT" in /*) ;; *) exit 91 ;; esac',
                 f"SCRIPT={quoted_script}",
                 'case "$SCRIPT" in /*) exit 90 ;; esac',
@@ -274,6 +279,18 @@ class WorkspaceSandboxExecutor:
                 f"printf %s {quoted_payload} | base64 -d | python3 \"$REAL\"",
             ]
         )
+
+    @staticmethod
+    def _storage_path_for(backend: Any) -> str:
+        """取沙箱存储根，与 ``PaasSandboxBackend._build_volume_mounts`` 使用同一属性。"""
+        value = getattr(backend, "storage_path", "")
+        if not isinstance(value, str):
+            return ""
+        normalized = value.strip().rstrip("/")
+        if not normalized or not _SAFE_STORAGE_PATH.fullmatch(normalized):
+            logger.warning("[Hook][Workspace] invalid storage path for workspace root: %r", value)
+            return ""
+        return normalized
 
     # ------------------------------------------------------------------
     # 辅助
