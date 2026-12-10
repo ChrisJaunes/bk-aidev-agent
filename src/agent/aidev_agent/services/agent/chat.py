@@ -41,6 +41,7 @@ from aidev_agent.core.ag_ui.utils import (
 )
 from aidev_agent.core.citations import uses_citations
 from aidev_agent.core.nodes.model import convert_chat_history_to_messages
+from aidev_agent.core.nodes.pv import add_pv_info, agent_pv_list
 from aidev_agent.core.tools.a2a_tools.types import AgentBackendType, AgentSpec
 from aidev_agent.core.tools.ptc.session import PtcSessionManager
 from aidev_agent.core.tools.runtime_tools import RuntimeBackendResolver
@@ -1090,6 +1091,10 @@ class ChatCompletionAgent(BaseModel):
         platform_pv = self._fetch_execute_pv() or self._fetch_platform_pv(execute_kwargs.running_pv_id(self.thread_id))
         if platform_pv:
             state["runtime_paas_sbx_pv"] = platform_pv
+        # agent 级 PV 在入口即注入，保证 turn_start 也能拿到工作区卷（reducer 幂等去重）
+        agent_pvs = agent_pv_list(state.get("runtime_paas_sbx_pv"))
+        if agent_pvs:
+            state["runtime_paas_sbx_pv"] = add_pv_info(state.get("runtime_paas_sbx_pv"), agent_pvs)
 
         if execute_kwargs.stream:
             if execute_kwargs.legacy_streaming:
@@ -1363,10 +1368,13 @@ class ChatCompletionAgent(BaseModel):
         # 快照 messages 数据源为 lossless ChatPrompt 单账本（含本轮 patch 记录并入）；
         # run_id/stream_input 仍用 langchain messages（LLM 路径不受影响）。
         agui_messages = self._build_snapshot_agui_messages()
-        if not state.get("runtime_paas_sbx_pv") and self.pv_file_service:
+        if not has_session_pv(state) and self.pv_file_service:
             signed_volume = self.pv_file_service.cached_volume_id(self.thread_id)
             if signed_volume:
-                state["runtime_paas_sbx_pv"] = _session_pv_mounts(self.thread_id, signed_volume, "platform")
+                state["runtime_paas_sbx_pv"] = add_pv_info(
+                    state.get("runtime_paas_sbx_pv"),
+                    _session_pv_mounts(self.thread_id, signed_volume, "platform"),
+                )
         preprocessed = self._prepare_stream_input(
             agent_e,
             cfg,

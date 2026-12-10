@@ -66,11 +66,16 @@ class HookIdentity:
 
 @dataclass(frozen=True)
 class HookContext:
-    """传给处理器的唯一入参；``payload`` 承载原生对象（见模块注释）。"""
+    """传给处理器的唯一入参；``payload`` 承载原生对象（见模块注释）。
+
+    ``state`` 是当前 LangGraph state 的只读视图，供需要读取 PV 等运行态信息的
+    处理器使用；进程内处理器不依赖它，缺省为 ``None``。
+    """
 
     point: HookPoint
     identity: HookIdentity = field(default_factory=HookIdentity)
     payload: Any = None
+    state: Any = None
 
 
 class HookAbort(AgentException):

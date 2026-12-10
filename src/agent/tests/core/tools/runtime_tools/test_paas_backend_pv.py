@@ -345,3 +345,27 @@ def test_ensure_sandbox_sends_read_only_and_resources():
         {"volume_id": "v-agent", "mount_path": "/app/storage/agent", "read_only": True}
     ]
     assert (payload["cpu"], payload["memory"], payload["idle_timeout_seconds"]) == (4, 4, 86400)
+
+
+def test_sandbox_id_property_reflects_creation_state():
+    """只读 sandbox_id 属性用于判定沙箱是否已创建（None 表示尚未创建）。"""
+    backend = _make_backend()
+    assert backend.sandbox_id is None
+
+    backend._sandbox_id = "sb-created"
+    assert backend.sandbox_id == "sb-created"
+
+
+def test_build_volume_mounts_skips_agent_pv_without_read_only():
+    """agent 级 PV 未显式 read_only=true 时不挂载，避免工作区脚本卷被写。"""
+    backend = _make_backend()
+    state = {
+        "runtime_paas_sbx_pv": [
+            {"type": "paas-sbx-pv", "volume_id": "v-agent", "mount_path": "agent"},
+            {"type": "paas-sbx-pv", "volume_id": "v-session", "mount_path": "session"},
+        ]
+    }
+
+    mounts = backend._build_volume_mounts(state)
+
+    assert mounts == [{"volume_id": "v-session", "mount_path": "/app/storage/session"}]

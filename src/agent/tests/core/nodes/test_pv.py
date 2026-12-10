@@ -750,3 +750,103 @@ def test_pv_node_creates_pv_for_read_image_paas_runtime():
 )
 def test_ptc_tools_need_pv_only_when_bound_to_paas(enabled, call):
     assert _tool_call_needs_pv(call, enable_pv_by_ptc=enabled) is enabled
+
+
+# ---------------------------------------------------------------------------
+# agent 级 PV（工作区只读卷）
+# ---------------------------------------------------------------------------
+
+_PV_MOD = _pv_mod
+AGENT_PV = {
+    "type": "paas-sbx-pv",
+    "volume_id": "vol-agent",
+    "mount_path": "agent",
+    "read_only": True,
+}
+SESSION_PV = {
+    "type": "paas-sbx-pv",
+    "volume_id": "vol-session",
+    "mount_path": "session",
+    "source": "platform",
+}
+
+
+def test_agent_pv_identity_is_fixed():
+    """agent PV 的 reducer 身份固定为 (paas-sbx-pv, agent)，平台换卷时覆盖而非追加。"""
+    assert _PV_MOD._pv_identity(AGENT_PV) == ("paas-sbx-pv", "agent")
+    assert _PV_MOD._pv_identity(SESSION_PV) == ("paas-sbx-pv", "session")
+
+
+def test_add_pv_info_upserts_agent_pv():
+    first = [*[SESSION_PV], {**AGENT_PV, "volume_id": "vol-old"}]
+    second = [{**AGENT_PV, "volume_id": "vol-new"}]
+
+    merged = add_pv_info(first, second)
+
+    assert [pv["volume_id"] for pv in merged] == ["vol-session", "vol-new"]
+
+
+@pytest.mark.parametrize(
+    "pv",
+    [
+        {**AGENT_PV, "read_only": None},
+        {**AGENT_PV, "read_only": False},
+        {**AGENT_PV, "volume_id": ""},
+        {**AGENT_PV, "mount_path": "session"},
+    ],
+)
+def test_normalize_agent_pv_rejects_invalid(pv):
+    assert _PV_MOD.normalize_agent_pv(pv) is None
+
+
+def test_normalize_agent_pv_requires_explicit_read_only():
+    assert _PV_MOD.normalize_agent_pv({k: v for k, v in AGENT_PV.items() if k != "read_only"}) is None
+    assert _PV_MOD.normalize_agent_pv(AGENT_PV)["read_only"] is True
+
+
+def test_agent_pv_list_prefers_platform_and_falls_back_to_env(monkeypatch):
+    monkeypatch.setenv("BKAI_AGENT_HOOK_PV_ID", "vol-env")
+
+    assert _PV_MOD.agent_pv_list([AGENT_PV])[0]["volume_id"] == "vol-agent"
+    env_pvs = _PV_MOD.agent_pv_list([])
+    assert env_pvs[0]["volume_id"] == "vol-env"
+    assert env_pvs[0]["source"] == "env"
+    assert env_pvs[0]["read_only"] is True
+
+
+def test_agent_pv_list_without_env_returns_empty(monkeypatch):
+    monkeypatch.delenv("BKAI_AGENT_HOOK_PV_ID", raising=False)
+    assert _PV_MOD.agent_pv_list([]) == []
+
+
+def test_pv_node_keeps_agent_pv_on_early_return(monkeypatch):
+    """已有 platform session PV 早退时，agent PV 仍然下发。"""
+    monkeypatch.delenv("BKAI_AGENT_HOOK_PV_ID", raising=False)
+    pv_node = make_pv_node(client=_make_mock_client(), app_code="test-app")
+
+    result = pv_node(
+        {"runtime_paas_sbx_pv": [SESSION_PV, AGENT_PV], "messages": []},
+        _make_config(session_code="test-session"),
+    )
+
+    assert result["runtime_paas_sbx_pv"] == [{**AGENT_PV, "volume_name": ""}]
+
+
+def test_pv_node_injects_env_agent_pv(monkeypatch):
+    """平台未下发 agent PV 时，测试通道 env 会补一条并随早退路径写入。"""
+    monkeypatch.setenv("BKAI_AGENT_HOOK_PV_ID", "vol-env")
+    pv_node = make_pv_node(client=_make_mock_client(), app_code="test-app")
+
+    result = pv_node({"runtime_paas_sbx_pv": [SESSION_PV], "messages": []}, _make_config())
+
+    agent_pvs = [pv for pv in result["runtime_paas_sbx_pv"] if pv["mount_path"] == "agent"]
+    assert agent_pvs == [
+        {
+            "type": "paas-sbx-pv",
+            "volume_id": "vol-env",
+            "volume_name": "",
+            "mount_path": "agent",
+            "read_only": True,
+            "source": "env",
+        }
+    ]

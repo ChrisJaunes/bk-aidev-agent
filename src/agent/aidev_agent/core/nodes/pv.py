@@ -27,6 +27,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
 
 from aidev_agent.api.paas_client import Client
+from aidev_agent.core.hook.workspace.config import hook_pv_id
 from aidev_agent.core.tools.read_image import _parse_image_uri
 from aidev_agent.pydantic_models import ExecuteKwargs
 
@@ -35,6 +36,7 @@ logger = logging.getLogger(__name__)
 # 复用 read_image 的 file:// 解析规则，避免两处判定漂移导致 PV 漏建或误建。
 _PAAS_RUNTIME_PREFIX = "paas_sandbox"
 _READ_IMAGE_TOOL_NAME = "read_image"
+_AGENT_MOUNT_PATH = "agent"
 
 
 class PVState(TypedDict):
@@ -46,10 +48,68 @@ def _is_session_pv(pv: dict) -> bool:
     return pv.get("type") == "paas-sbx-pv" and pv.get("mount_path") == "session"
 
 
+def _is_agent_pv(pv: dict) -> bool:
+    """判断是否为 agent 级 paas-sbx-pv（工作区脚本只读卷）。"""
+    return pv.get("type") == "paas-sbx-pv" and pv.get("mount_path") == _AGENT_MOUNT_PATH
+
+
+def normalize_agent_pv(pv: dict) -> dict | None:
+    """归一化一条 agent 级 PV；缺卷 ID 或未显式只读时返回 ``None``。
+
+    ``read_only`` 缺失时不得默认可写：该卷承载 hook 脚本，必须由平台显式声明只读。
+    """
+    if not isinstance(pv, dict) or not _is_agent_pv(pv):
+        return None
+    volume_id = str(pv.get("volume_id") or "").strip()
+    if not volume_id:
+        logger.warning("agent PV ignored: volume_id is empty")
+        return None
+    if pv.get("read_only") is not True:
+        logger.warning("agent PV ignored: read_only must be explicitly true, volume_id=%s", volume_id)
+        return None
+    normalized = copy(pv)
+    normalized["volume_id"] = volume_id
+    normalized["mount_path"] = _AGENT_MOUNT_PATH
+    normalized["read_only"] = True
+    normalized.setdefault("volume_name", "")
+    return normalized
+
+
+def agent_pv_list(existing: list[dict] | None) -> list[dict]:
+    """返回本轮应下发的 agent 级 PV：优先平台下发，缺省时用测试通道 env 补一条。"""
+    normalized = [pv for pv in (normalize_agent_pv(item) for item in existing or []) if pv]
+    if normalized:
+        return normalized
+    volume_id = hook_pv_id()
+    if not volume_id:
+        return []
+    return [
+        {
+            "type": "paas-sbx-pv",
+            "volume_id": volume_id,
+            "volume_name": "",
+            "mount_path": _AGENT_MOUNT_PATH,
+            "read_only": True,
+            "source": "env",
+        }
+    ]
+
+
+def _with_agent_pv(update: dict, agent_pvs: list[dict]) -> dict:
+    """把 agent PV 合并进节点返回值，保证所有早退路径都不丢工作区卷。"""
+    if not agent_pvs:
+        return update
+    current = update.get("runtime_paas_sbx_pv")
+    merged = add_pv_info(current, agent_pvs) if current is not None else list(agent_pvs)
+    return {**update, "runtime_paas_sbx_pv": merged}
+
+
 def _pv_identity(pv: dict) -> tuple:
-    """返回 PV reducer 的逻辑身份。"""
+    """返回 PV reducer 的逻辑身份；会话卷与工作区卷各占一个固定槽位。"""
     if _is_session_pv(pv):
         return ("paas-sbx-pv", "session")
+    if _is_agent_pv(pv):
+        return ("paas-sbx-pv", "agent")
     return tuple(sorted(pv.items()))
 
 
@@ -180,8 +240,10 @@ def make_pv_node(
     """
 
     def pv_node(state: dict, config: RunnableConfig) -> dict:
-        # 步骤 1：检查是否已有 session 级别的 PV
+        # 步骤 0：先归一化 agent 级 PV，后续所有返回路径都带上它
         existing_pv = state.get("runtime_paas_sbx_pv", [])
+        agent_pvs = agent_pv_list(existing_pv)
+        # 步骤 1：检查是否已有 session 级别的 PV
         existing_session_pv = next((pv for pv in existing_pv if _is_session_pv(pv)), None)
         configurable = config.get("configurable", {})
         thread_id = configurable.get("thread_id", "")
@@ -190,21 +252,21 @@ def make_pv_node(
 
         if existing_session_pv:
             if existing_session_pv.get("source") == "platform":
-                return {}
+                return _with_agent_pv({}, agent_pvs)
             if session_code:
                 retried_pv = _try_writeback(resource_manager, session_code, existing_session_pv)
                 if retried_pv.get("source") == "platform":
-                    return {"runtime_paas_sbx_pv": [retried_pv]}
-            return {}
+                    return _with_agent_pv({"runtime_paas_sbx_pv": [retried_pv]}, agent_pvs)
+            return _with_agent_pv({}, agent_pvs)
 
         # 步骤 2：检查最后一条消息是否包含 paas_sandbox 或 agent tool_call
         messages = state.get("messages", [])
         if not messages:
-            return {}
+            return _with_agent_pv({}, agent_pvs)
 
         last_message = messages[-1]
         if not isinstance(last_message, AIMessage) or not last_message.tool_calls:
-            return {}
+            return _with_agent_pv({}, agent_pvs)
 
         should_create_pv = False
 
@@ -223,7 +285,7 @@ def make_pv_node(
             should_create_pv = True
 
         if not should_create_pv:
-            return {}
+            return _with_agent_pv({}, agent_pvs)
 
         # 步骤 2.5：创建前读会话已绑定的卷，避免覆盖上传路径先写入的 PV
         if session_code and resource_manager is not None:
@@ -231,17 +293,20 @@ def make_pv_node(
             if isinstance(session, dict):
                 existing_volume_id = str(((session.get("session_property") or {}).get("sandbox_pv_id") or "")).strip()
                 if existing_volume_id:
-                    return {
-                        "runtime_paas_sbx_pv": [
-                            {
-                                "type": "paas-sbx-pv",
-                                "volume_id": existing_volume_id,
-                                "volume_name": "",
-                                "mount_path": "session",
-                                "source": "platform",
-                            }
-                        ]
-                    }
+                    return _with_agent_pv(
+                        {
+                            "runtime_paas_sbx_pv": [
+                                {
+                                    "type": "paas-sbx-pv",
+                                    "volume_id": existing_volume_id,
+                                    "volume_name": "",
+                                    "mount_path": "session",
+                                    "source": "platform",
+                                }
+                            ]
+                        },
+                        agent_pvs,
+                    )
 
         # 步骤 3：使用 thread_id 构造 volume_name（thread_id 始终存在，session_code 可选）
         volume_name = f"agent-pv-{thread_id}-{str(uuid.uuid4())[:8]}"
@@ -261,7 +326,7 @@ def make_pv_node(
         volume_id = data.get("uuid") if isinstance(data, dict) else None
         if not volume_id:
             logger.error("create_agent_sandbox_volume response missing uuid: %s", result)
-            return {}
+            return _with_agent_pv({}, agent_pvs)
 
         # 步骤 5：构造 runtime PV，有 session_code 时尽力写回管理平台
         runtime_pv = {
@@ -276,6 +341,6 @@ def make_pv_node(
             _delete_unpersisted_volume(client, app_code, volume_id)
 
         # 步骤 6：返回 PV 信息写入 state
-        return {"runtime_paas_sbx_pv": [pv]}
+        return _with_agent_pv({"runtime_paas_sbx_pv": [pv]}, agent_pvs)
 
     return pv_node

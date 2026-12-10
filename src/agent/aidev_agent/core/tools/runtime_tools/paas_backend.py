@@ -351,6 +351,11 @@ class PaasSandboxBackend(RuntimeBackend):
     # ---- 额外脱敏值 ----
 
     @property
+    def sandbox_id(self) -> str | None:
+        """当前已创建的沙箱 UUID；``None`` 表示本次请求尚未创建沙箱。"""
+        return self._sandbox_id
+
+    @property
     def extra_sensitive_values(self) -> list[str]:
         """该 backend 需额外脱敏的值列表（来自 envs_mask 指定的 env 变量值）。"""
         return self._extra_sensitive_values
@@ -599,6 +604,10 @@ class PaasSandboxBackend(RuntimeBackend):
         mounts = []
         for pv in pv_list:
             if pv.get("type") == "paas-sbx-pv":
+                if pv.get("mount_path") == "agent" and pv.get("read_only") is not True:
+                    # 工作区卷承载 hook 脚本，未显式只读时不得挂载（PaaS 默认读写，不能默认可写）
+                    logger.warning("agent PV ignored: read_only must be explicitly true")
+                    continue
                 actual_mount = storage_path.rstrip("/") + "/" + pv["mount_path"]
                 mount: dict[str, Any] = {"volume_id": pv["volume_id"], "mount_path": actual_mount}
                 if pv.get("read_only") is not None:

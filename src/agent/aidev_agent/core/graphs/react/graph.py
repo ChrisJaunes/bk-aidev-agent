@@ -60,6 +60,11 @@ from aidev_agent.core.graphs.react.tool_loading_mode import (
     filter_tools_by_request,
 )
 from aidev_agent.core.hook.runner import HookRunner
+from aidev_agent.core.hook.workspace import (
+    WorkspaceSandboxExecutor,
+    build_workspace_handlers,
+    load_workspace_hooks,
+)
 from aidev_agent.core.nodes.knowledge import make_knowledge_node
 from aidev_agent.core.nodes.model import ModelNodeSettings
 from aidev_agent.core.nodes.model import build_model_node as std_make_model_node
@@ -190,7 +195,7 @@ def _make_turn_start_node(hook_runner: HookRunner):
 
     def turn_start(state: dict, config: RunnableConfig) -> dict:
         messages = list(state.get("messages") or [])
-        hooked = hook_runner.turn_start(config, messages)
+        hooked = hook_runner.turn_start(config, messages, state)
         if hooked is None:
             return {}
         # 输入是整表替换语义：先清空 state 中的历史，再写入处理器给出的列表。
@@ -203,7 +208,7 @@ def _make_turn_end_node(hook_runner: HookRunner):
     """``turn_end`` 节点：本轮走到终点时触发一次；中断与异常不会到达此节点。"""
 
     def turn_end(state: dict, config: RunnableConfig) -> dict:
-        hook_runner.turn_end(config)
+        hook_runner.turn_end(config, state)
         return {}
 
     return turn_end
@@ -283,6 +288,9 @@ class ReActAgentBuilder:
         self._personal_memory: PersonalMemoryRuntime | None = None
         # 进程内 hook 处理器集合（HookSet）；None 表示未注入，装配形状与基线一致
         self._hook_handlers = None
+        # 工作区 hook：点位 -> handler 元组；None / 空表示未启用
+        self._workspace_handlers = None
+        self._workspace_executor: WorkspaceSandboxExecutor | None = None
 
     # ====================================================================================================
     # 模型设置
@@ -1202,6 +1210,37 @@ class ReActAgentBuilder:
             return
         resolver.register_alias("ptc", ptc.runtime_name)
 
+    def _build_hook_runner(self) -> HookRunner | None:
+        """进程内 handler 与工作区 hook 都未启用时返回 ``None``（装配形状与基线一致）。"""
+        if self._hook_handlers is None and not self._workspace_handlers:
+            return None
+        return HookRunner(self._hook_handlers, workspace=self._workspace_handlers)
+
+    def _prepare_workspace_hooks(self) -> None:
+        """装配期解析 ``BKAI_AGENT_HOOKS`` 并构造工作区 handler。
+
+        未配置、无 resolver 或解析异常时都不创建工作区组件（降级为无工作区 hook），
+        不影响 Agent 构建；装配失败只影响本轮能力，不抛给调用方。
+        """
+        # 每次 build() 重新装配：先清空上一次结果，避免环境变量变更后沿用旧 handler
+        self._workspace_handlers = None
+        self._workspace_executor = None
+        resolver = self._runtime_backend_resolver
+        if resolver is None:
+            return
+        try:
+            hooks = load_workspace_hooks()
+            if not hooks:
+                return
+            executor = WorkspaceSandboxExecutor(resolver)
+            handlers = build_workspace_handlers(hooks, executor)
+        except Exception:  # noqa: BLE001 - 装配期容错：最坏情况是本轮无工作区 hook
+            logger.warning("[Hook][Workspace] assembly degraded, workspace hooks disabled", exc_info=True)
+            return
+        if handlers:
+            self._workspace_executor = executor
+            self._workspace_handlers = handlers
+
     def _prepare_a2a(self) -> None:
         """准备 A2A 多智能体系统。
 
@@ -1564,13 +1603,15 @@ class ReActAgentBuilder:
 
         self._prepare_agent_options()
 
-        # hook 执行器为每次 build() 新建；未注入时全链路保持 None
-        hook_runner = HookRunner(self._hook_handlers) if self._hook_handlers is not None else None
-
         # Skills / runtime tools setup (must run before preparing tools)
         if self._enable_skills:
             self._prepare_skills()
         self._prepare_ptc()
+        # 工作区 hook 在 PTC 之后装配：目标解析要复用已注册的 ptc 别名
+        self._prepare_workspace_hooks()
+
+        # hook 执行器为每次 build() 新建；进程内 handler 与工作区 hook 都未启用时保持 None
+        hook_runner = self._build_hook_runner()
 
         # A2A 后端注册（必须在工具注入之前执行）
         if self._enable_a2a_tool:

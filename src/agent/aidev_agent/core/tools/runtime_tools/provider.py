@@ -427,6 +427,13 @@ class RuntimeBackendResolver:
     def canonical_runtime(self, name: str) -> str:
         return self._aliases.get(name, name)
 
+    def runtime_names(self) -> tuple[str, ...]:
+        """全部已注册的运行时路由名（含别名与延迟后端），只读。
+
+        供需要「按运行时类型前缀挑选目标」的调用方使用；返回快照，不暴露内部字典。
+        """
+        return tuple(sorted(self._backends.keys() | self._lazy_backends.keys() | self._aliases.keys()))
+
     def register_alias(self, name: str, target: str) -> None:
         """Route a logical target to an existing backend without another resource owner."""
         target = self.canonical_runtime(target)
