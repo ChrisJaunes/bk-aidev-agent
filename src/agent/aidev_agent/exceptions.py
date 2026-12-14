@@ -62,6 +62,12 @@ class AgentException(AIDevException):
         return result
 
 
+class StructuredOutputError(ValueError):
+    """The assistant did not deliver a complete validated result."""
+
+    code = "STRUCTURED_OUTPUT_INVALID"
+
+
 class AgentDeadlineExceededError(TimeoutError):
     """The configured total Agent/session runtime limit was exhausted."""
 

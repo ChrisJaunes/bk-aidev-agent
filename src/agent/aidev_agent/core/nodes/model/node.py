@@ -50,6 +50,7 @@ from .prompt_middleware import (
     NoSystemInThinkingMiddleware,
     RoleDefinitionMiddleware,
     StructuredChatFormatMiddleware,
+    StructuredOutputPromptMiddleware,
 )
 from .pydantic_models import ModelChainState, ModelNodeSettings, ProcessorContext
 from .quality_gate import QualityGate
@@ -95,6 +96,8 @@ def _build_node_result(ctx: ProcessorContext) -> Dict[str, Any]:
     因此仅在中间件写入 ``_handoff_state_update`` 时附带 handoff 键。
     """
     result: Dict[str, Any] = {"messages": [*ctx.metadata.get("_handoff_messages", []), ctx.response]}
+    if "structured_response" in ctx.metadata:
+        result["structured_response"] = ctx.metadata["structured_response"]
     handoff_update = ctx.metadata.get("_handoff_state_update")
     if handoff_update is not None:
         result["handoff"] = handoff_update
@@ -133,6 +136,7 @@ def build_model_node(
     use_structured_response = node_options.use_structured_response
     enable_parallel_tool_calls = node_options.enable_parallel_tool_calls
     quality_gate = QualityGate(
+        output_schema=node_options.output_schema,
         judge_llm=judge_llm,
         enable_judge_response=node_options.enable_judge_response,
     )
@@ -238,12 +242,16 @@ def build_model_node(
     for m in getattr(node_options, "extra_tool_middlewares", []) or []:
         context_assembly.add_middleware("tool", m)
 
+    if use_structured_response and node_options.output_schema is not None:
+        context_assembly.add_middleware("template", StructuredOutputPromptMiddleware(node_options.output_schema))
+
     # 在闭包作用域中一次性构建共享的 LCEL 模型链。
     model_chain = _build_model_chain(
         llm=llm,
         context_assembly=context_assembly,
         max_retries=node_options.max_model_retries,
         quality_gate=quality_gate,
+        structured_output=node_options.output_schema is not None,
         use_structured_response=use_structured_response,
         enable_parallel_tool_calls=enable_parallel_tool_calls,
         use_tool_call_promotion=node_options.use_tool_call_promotion,

@@ -52,6 +52,7 @@ from .events import (
 )
 from .types import (
     CONTEXT_COMPRESSION_TAG,
+    STRUCTURED_CANDIDATE_TAG,
     CustomEventNames,
     Interrupt,
     LangGraphEventTypes,
@@ -562,7 +563,7 @@ class LangGraphAgent:
         event: Any,
         state: State,  # noqa: ARG002
     ) -> AsyncGenerator[BaseEvent, None]:
-        if event.get("metadata", {}).get("ptc_internal") is True:
+        if event.get("metadata", {}).get("ptc_internal") is True or STRUCTURED_CANDIDATE_TAG in event.get("tags", []):
             return
         event_type = event.get("event")
         # 上下文压缩的内部 LLM 调用不向前端展示，也不落库
@@ -837,6 +838,25 @@ class LangGraphAgent:
             self.messages_in_process[self.active_run["id"]] = None
 
     async def _handle_on_custom_event(self, event: Any) -> AsyncGenerator[BaseEvent, None]:
+        if event["name"] == CustomEventNames.ValidatedMessage:
+            output = event["data"]
+            if not self.front_end_display:
+                return
+            for call in output.tool_calls:
+                self.active_run["has_function_streaming"] = True
+                yield ToolCallStartEvent(
+                    tool_call_id=call["id"], tool_call_name=call["name"], parent_message_id=output.id
+                )
+                yield ToolCallArgsEvent(tool_call_id=call["id"], delta=json.dumps(call["args"], ensure_ascii=False))
+                yield ToolCallEndEvent(tool_call_id=call["id"])
+            if output.content:
+                self.active_run["has_text_output"] = True
+                yield TextMessageStartEvent(message_id=output.id, role="assistant")
+                yield TextMessageContentEvent(message_id=output.id, delta=output.content)
+                yield TextMessageEndEvent(message_id=output.id)
+            async for ev in self._handle_on_chat_model_end_event({**event, "data": {"output": output}}):
+                yield ev
+            return
         if event["name"] == CustomEventNames.OnUserMessage:
             data = event["data"]
             message = data["message"]

@@ -24,7 +24,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
 from langgraph.graph.state import CompiledStateGraph
 
-from aidev_agent.exceptions import extract_model_error_message
+from aidev_agent.exceptions import StructuredOutputError, extract_model_error_message
 from aidev_agent.packages.interrupt_manager import (
     ASK_USER_QUESTION_TOOL_NAME,
     TOOL_APPROVAL_REASON,
@@ -596,10 +596,15 @@ class AidevAGUIAgent(LangGraphAGUIAgent):
         try:
             async for event in super()._handle_stream_events(input, config):
                 yield event
+        except StructuredOutputError as exc:
+            yield self._dispatch_event(RunErrorEvent(message=str(exc), code=exc.code))
         except Exception as e:
             logger.exception(f"Failed to handle stream events: {e}")
             error_chunk = extract_model_error_message(e)
             yield self._dispatch_event(RunErrorEvent(message=error_chunk))
+            if config.get("configurable", {}).get("structured_output_enabled"):
+                # 网关及修正请求失败时也不能声明结构化结果已生成。
+                return
             # 补发 RunFinishedEvent 确保前端和 BaseSessionWriter 收到完整的结束信号
             yield self._dispatch_event(
                 RunFinishedEvent(

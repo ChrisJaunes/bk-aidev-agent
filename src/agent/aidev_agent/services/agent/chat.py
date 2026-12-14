@@ -1172,6 +1172,8 @@ class ChatCompletionAgent(BaseModel):
                 continue
             if not isinstance(event, dict):
                 continue
+            if event.get("type") == "RUN_ERROR" and cfg["configurable"].get("structured_output_enabled"):
+                raise AgentException(message=event.get("message") or "Agent 执行失败")
             if event.get("type") == "TEXT_MESSAGE_CONTENT":
                 text.append(event.get("delta", ""))
                 message_id = event.get("messageId", message_id)

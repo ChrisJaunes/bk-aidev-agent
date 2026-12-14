@@ -33,7 +33,7 @@ from langchain_core.runnables.schema import StreamEvent
 from typing_extensions import NotRequired
 
 from aidev_agent.config import settings
-from aidev_agent.core.ag_ui.types import CustomMessageType
+from aidev_agent.core.ag_ui.types import STRUCTURED_CANDIDATE_TAG, CustomEventNames, CustomMessageType
 from aidev_agent.enums import StreamEventType
 from aidev_agent.utils import Empty
 from aidev_agent.utils.async_utils import async_generator_with_timeout, async_to_sync_generator
@@ -306,6 +306,16 @@ class BkAiStreamingProtocol:
         Returns:
             转换后的前端事件，如果不需要输出则返回 None
         """
+        if item != Empty and STRUCTURED_CANDIDATE_TAG in item.get("tags", []):
+            return
+        if (
+            item != Empty
+            and item.get("name") == CustomEventNames.ValidatedMessage
+            and item.get("event") == "on_custom_event"
+        ):
+            if not item["data"].content:
+                return
+            item = {**item, "data": {"custom_return_chunk": item["data"].content}}
         # 处理空事件
         if item == Empty:
             if self.last_ret_is_empty or self.first_chunk:

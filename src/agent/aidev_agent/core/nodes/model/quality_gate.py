@@ -26,6 +26,8 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage
 from langchain_core.runnables.config import ensure_config, get_callback_manager_for_config
 
+from aidev_agent.core.tools.structured_output import SUBMIT
+from aidev_agent.exceptions import StructuredOutputError
 from aidev_agent.packages.langgraph.streaming.utils import conditional_dispatch_custom_event
 
 from .pydantic_models import (
@@ -33,8 +35,10 @@ from .pydantic_models import (
     RecoveryNudgeError,
     RecoveryPrefillError,
     RecoveryRetryError,
+    StructuredOutputRetry,
     TruncationError,
 )
+from .structured_output import StructuredOutputValidator
 from .utils import (
     extract_text_from_content,
     has_content_after_think_block,
@@ -90,6 +94,7 @@ class ResponseRoute(enum.Enum):
     """
 
     # 正常路径
+    STRUCTURED_COMPLETION = "structured_completion"
     NORMAL_COMPLETION = "normal_completion"  # 有内容，无工具调用 → 结束对话
     TOOL_EXECUTION = "tool_execution"  # 有工具调用 → 进入工具执行
 
@@ -176,16 +181,19 @@ class QualityGate:
         *,
         judge_llm: BaseChatModel | None = None,
         enable_judge_response: bool = True,
+        output_schema: dict | None = None,
     ) -> None:
         """初始化质量门禁。
 
         Args:
+            output_schema: 最终回答的 JSON Schema，未配置时保留默认恢复流程。
             judge_llm: 判断用 LLM 实例。构造一次并复用（避免每次响应重建）。
                 为 None 时 fail-open（跳过判断，视为已完成）。
             enable_judge_response: 是否启用任务完成度评估。关闭后
                 ``has_content`` 分支直接返回 ``NORMAL_COMPLETION``，省去
                 每次正常响应的额外判断 LLM 调用。
         """
+        self.output_validator = StructuredOutputValidator(output_schema) if output_schema is not None else None
         self.judge_llm = judge_llm
         self.enable_judge_response = enable_judge_response
 
@@ -340,6 +348,12 @@ class QualityGate:
         recovery = ctx.model_chain_state
         working_messages = ctx.messages
 
+        # 提交工具和直接 JSON 都进入同一校验路径。纠错响应绝不能分派给 ToolNode。
+        if self.output_validator and (
+            recovery.repairing_output or all(call["name"] == SUBMIT for call in response.tool_calls)
+        ):
+            return ResponseRoute.STRUCTURED_COMPLETION
+
         # 1. 截断的工具调用 → 需要重建 chain 并重试。
         #    必须在通用 tool_calls 检查之前处理，否则截断的工具调用会被误判为正常工具执行。
         if (
@@ -426,6 +440,28 @@ class QualityGate:
     # 质量门禁执行（ctx 进 ctx 出，供 model_chain LCEL 管道使用）
     # ------------------------------------------------------------------
 
+    def _validate_output(self, ctx: ProcessorContext) -> ProcessorContext:
+        """校验最终提交。纠错采用独立预算，只保留输出工具。"""
+        response = ctx.response
+        recovery = ctx.model_chain_state
+        try:
+            data, message = self.output_validator.validate(response)
+        except StructuredOutputError as exc:
+            if recovery.repairing_output:
+                raise
+            recovery.repairing_output = True
+            ctx.tools = [tool for tool in ctx.tools if tool.name == SUBMIT]
+            candidate = response.tool_calls or response.content
+            ctx.messages.append(
+                HumanMessage(
+                    content=f"上次提交：{candidate}\n{exc}。请根据已有信息修正，只提交最终结果，不要调用业务工具。"
+                )
+            )
+            raise StructuredOutputRetry(response, str(exc)) from exc
+        ctx.metadata["structured_response"] = data
+        ctx.response = message
+        return ctx
+
     def __call__(self, ctx: ProcessorContext) -> ProcessorContext:
         """评估模型响应质量并决定后续路由。
 
@@ -434,16 +470,27 @@ class QualityGate:
         """
         response = ctx.response
 
-        # 非 AIMessage 直接结束
         if not isinstance(response, AIMessage):
+            if self.output_validator:
+                raise StructuredOutputError("结构化输出需要 AIMessage")
             return ctx
 
         route = self.validate_response(ctx)
 
-        # 终端路由：正常返回，不抛异常
+        if route == ResponseRoute.STRUCTURED_COMPLETION:
+            return self._validate_output(ctx)
         if route == ResponseRoute.NORMAL_COMPLETION:
             return ctx
         if route == ResponseRoute.TOOL_EXECUTION:
+            if self.output_validator:
+                # 混合调用只保留业务工具，丢弃草稿和过早提交的结果。
+                ctx.metadata["structured_response"] = None
+                ctx.response = AIMessage(
+                    content="",
+                    tool_calls=[call for call in response.tool_calls if call["name"] != SUBMIT],
+                    id=response.id or str(uuid4()),
+                    usage_metadata=response.usage_metadata,
+                )
             return ctx
 
         # 工具后空响应 → 发送提示
@@ -477,7 +524,8 @@ class QualityGate:
                 # This response is synthesized after provider streaming has ended.
                 # Emit it explicitly so streaming clients receive the same failure
                 # explanation as invoke/ainvoke callers.
-                if ctx.metadata.get("enable_custom_event", True):
+                # 结构化输出只在最终校验通过后发射正文。
+                if not self.output_validator and ctx.metadata.get("enable_custom_event", True):
                     callbacks = get_callback_manager_for_config(ensure_config())
                     if callbacks.parent_run_id is not None:
                         conditional_dispatch_custom_event(

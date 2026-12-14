@@ -18,6 +18,7 @@ to the current version of the project delivered to anyone in the future.
 
 from __future__ import annotations
 
+import json
 from typing import Literal
 
 from aidev_agent.core.citations import CITATION_INSTRUCTION, uses_citations
@@ -55,6 +56,17 @@ class StructuredChatFormatMiddleware:
             # NOTE: for structured_chat, agent_scratchpad must be inside human.
             ctx.prompt_slots.agent_scratchpad_slot = False
 
+        next()
+
+
+class StructuredOutputPromptMiddleware:
+    def __init__(self, schema: dict):
+        self.schema = json.dumps(schema, ensure_ascii=False)
+
+    def __call__(self, ctx: ProcessorContext, next: NextFunction) -> None:
+        slot = "{{ output_json_schema }}" if ctx.prompt_slots.template_format == "jinja2" else "{output_json_schema}"
+        ctx.prompt_slots.system += "\n最终答案必须是满足以下 JSON Schema 的 JSON 对象：" + slot
+        ctx.variables["output_json_schema"] = self.schema
         next()
 
 

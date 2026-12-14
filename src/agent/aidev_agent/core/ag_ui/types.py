@@ -24,6 +24,7 @@ from typing_extensions import NotRequired
 
 # 上下文压缩等内部 LLM 调用的 run tag：AG-UI 消费端据此丢弃其模型流事件
 CONTEXT_COMPRESSION_TAG = "context_compression"
+STRUCTURED_CANDIDATE_TAG = "aidev_structured_candidate"
 
 
 class LangGraphEventTypes(str, Enum):
@@ -41,6 +42,7 @@ class LangGraphEventTypes(str, Enum):
 
 
 class CustomEventNames(str, Enum):
+    ValidatedMessage = "aidev_validated_message"
     ManuallyEmitMessage = "manually_emit_message"
     ManuallyEmitToolCall = "manually_emit_tool_call"
     ManuallyEmitState = "manually_emit_state"

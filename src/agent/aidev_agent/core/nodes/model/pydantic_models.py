@@ -63,6 +63,7 @@ class ModelChainState:
     处理模型响应异常（空内容、仅思考响应、截断等）。
     """
 
+    repairing_output: bool = False
     empty_content_retries: int = 0
     thinking_prefill_retries: int = 0
     post_tool_empty_retried: bool = False
@@ -130,6 +131,7 @@ class ModelNodeSettings(BaseModel):
     serialization) for graph-layer composition.
     """
 
+    output_schema: dict | None = None
     use_structured_response: bool = Field(
         default=False,
         description="构建提示词时是否使用结构化响应模式",
@@ -255,6 +257,10 @@ class RecoveryException(Exception):
     def __init__(self, response: AIMessage, message: str = ""):
         self.response = response
         super().__init__(message or self.__class__.__name__)
+
+
+class StructuredOutputRetry(RecoveryException):
+    """单独的一次纠错，不消耗普通模型重试次数。"""
 
 
 class RecoveryRetryableException(RecoveryException):

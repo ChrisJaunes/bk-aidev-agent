@@ -19,6 +19,7 @@ to the current version of the project delivered to anyone in the future.
 from __future__ import annotations
 
 import logging
+import os
 from copy import copy
 from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Callable, List, Optional, Sequence, Tuple, get_type_hints
@@ -88,6 +89,7 @@ from aidev_agent.core.tools.skill.bkai_backend import BkAiBackend
 from aidev_agent.core.tools.skill.local_backend import LocalBackend as LocalSkillBackend
 from aidev_agent.core.tools.skill.provider import SkillRegistry
 from aidev_agent.core.tools.skill.types import SkillOptions, SkillProviderBackend
+from aidev_agent.core.tools.structured_output import SUBMIT, build_structured_output_tool
 from aidev_agent.core.tools.task import TeamTaskRecord, get_task_tools, merge_task_list
 from aidev_agent.core.tools.tool_lazy_loading import LazyToolCatalog, make_meta_tools
 from aidev_agent.core.tools.tool_lazy_loading.meta_tools import CALL_TOOL_NAME, DESCRIBE_TOOL_NAME
@@ -103,6 +105,7 @@ from aidev_agent.pydantic_models import (
     KnowledgeSettings,
     ModelContextSettings,
     SecuritySettings,
+    StructuredOutputSettings,
 )
 
 if TYPE_CHECKING:
@@ -154,6 +157,7 @@ class DefaultState(TypedDict):
     # Handoff 压缩状态（摘要、覆盖偏移、压缩轮次），随 checkpoint 持久化
     handoff: dict
     personal_memory: dict
+    structured_response: dict | None
 
 
 class KnowledgeInputState(TypedDict):
@@ -1643,16 +1647,28 @@ class ReActAgentBuilder:
             model_tools = builtin_tools
         else:
             model_tools = [t for t in tools if not lazy_catalog.is_deferred(t.name)]
+
+        options: dict[str, Any] = {}
+        if lazy_catalog is not None:
+            options["extra_template_middlewares"] = [ToolDirectoryMiddleware(catalog=lazy_catalog)]
+        # 显式开关优先，进程环境变量只对根智能体生效，不影响委托任务。
+        output = self._model_context_options.structured_output if self._model_context_options else None
+        if output is None and self._execute_kwargs.spawn_depth == 0 and (raw := os.getenv("BKAI_STRUCTURED_OUTPUT")):
+            output = StructuredOutputSettings.model_validate_json(raw)
+        if output and output.enabled:
+            if any(tool.name == SUBMIT for tool in tools):
+                raise ValueError(f"结构化输出保留工具名 {SUBMIT}")
+            options["output_schema"] = output.json_schema
+            if not use_structured_response:
+                # 仅向模型声明最终提交，不注册到 ToolNode、PTC 或延迟加载目录。
+                model_tools = [*model_tools, build_structured_output_tool(output.json_schema)]
+
         model_node_kwargs: dict[str, Any] = {
             "llm": self._llm,
             "non_thinking_llm": non_thinking_llm,
             "judge_llm": judge_llm,
             "tools": model_tools,
-            "node_options_kwargs": (
-                {"extra_template_middlewares": [ToolDirectoryMiddleware(catalog=lazy_catalog)]}
-                if lazy_catalog is not None
-                else None
-            ),
+            "node_options_kwargs": options or None,
         }
         if hook_runner is not None:
             model_node_kwargs["hook_runner"] = hook_runner
@@ -1706,6 +1722,9 @@ class ReActAgentBuilder:
             tools=tools if tools else None,
             hook_runner=hook_runner,
         )
+
+        if output and output.enabled:
+            cfg["configurable"]["structured_output_enabled"] = True
 
         # 添加适配器
         llm_code_agent_type = self._model_context_options.llm_code_agent_type if self._model_context_options else None

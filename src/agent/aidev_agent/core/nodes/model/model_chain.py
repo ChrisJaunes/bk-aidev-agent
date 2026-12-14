@@ -33,7 +33,7 @@ from openai import RateLimitError
 from tenacity import RetryError
 
 from aidev_agent.config import settings
-from aidev_agent.core.ag_ui.types import SessionPersistenceEventNames
+from aidev_agent.core.ag_ui.types import STRUCTURED_CANDIDATE_TAG, CustomEventNames, SessionPersistenceEventNames
 from aidev_agent.core.hook.protocol import HookRetry
 from aidev_agent.packages.langchain_core.output_parsers import StructuredOutputToToolMessageParser
 from aidev_agent.packages.opentelemetry.context_obs import measure_context, observe_assembly
@@ -51,6 +51,7 @@ from .pydantic_models import (
     ProcessorContext,
     RecoveryRetryError,
     RetryableRateLimitError,
+    StructuredOutputRetry,
 )
 from .quality_gate import QualityGate
 from .utils import has_content_after_think_block, promote_plain_text_tool_call_message
@@ -130,6 +131,7 @@ def build_llm_with_tools(
     enable_parallel_tool_calls: bool,
     use_tool_call_promotion: bool,
     track_memory_source: bool = False,
+    require_tool: bool = False,
 ) -> Runnable:
     """从原始 LLM 构建可执行的 chain。
 
@@ -164,7 +166,7 @@ def build_llm_with_tools(
             keep_memory_source=track_memory_source,
         )
     else:
-        chain = llm.bind_tools(tools)
+        chain = llm.bind_tools(tools, tool_choice="any") if require_tool else llm.bind_tools(tools)
 
     # 3. promotion（两个分支统一加；无工具时已在上方提前返回）
     if use_tool_call_promotion:
@@ -203,6 +205,7 @@ def _build_model_chain(
     token_limit: int | None = None,
     token_margin: int | None = None,
     track_memory_source: bool = False,
+    structured_output: bool = False,
     hook_runner=None,
 ) -> Runnable:
     """构建共享的 LCEL 模型链。
@@ -279,23 +282,28 @@ def _build_model_chain(
     # ------------------------------------------------------------------
     # 内部函数：LLM 调用步骤
     # ------------------------------------------------------------------
+    def _bind_model(ctx: ProcessorContext) -> Runnable:
+        bound = build_llm_with_tools(
+            llm=ctx.llm,
+            tools=ctx.tools,
+            use_structured_response=use_structured_response,
+            enable_parallel_tool_calls=enable_parallel_tool_calls,
+            use_tool_call_promotion=use_tool_call_promotion,
+            track_memory_source=track_memory_source,
+            require_tool=structured_output,
+        )
+        if structured_output:
+            bound = bound.with_config(tags=[STRUCTURED_CANDIDATE_TAG])
+        return _with_completion_callback(bound)
+
     def _call_llm(ctx: ProcessorContext) -> ProcessorContext:
         """从原始 LLM 构建 chain 并调用，处理 RateLimitError。
 
         依赖装配步骤（``_assemble``）已填充 ``ctx.tools``：单独复用该 lambda
         会退化为不绑定工具。
         """
-        tools = ctx.tools
         retry_strategy = _resolve_retry_strategy(ctx.llm)
-        llm_with_tools = build_llm_with_tools(
-            llm=ctx.llm,
-            tools=tools,
-            use_structured_response=use_structured_response,
-            enable_parallel_tool_calls=enable_parallel_tool_calls,
-            use_tool_call_promotion=use_tool_call_promotion,
-            track_memory_source=track_memory_source,
-        )
-        llm_with_tools = _with_completion_callback(llm_with_tools)
+        llm_with_tools = _bind_model(ctx)
         # max_tokens 在 invoke 时传入，避免 bind(max_tokens) 与 bind_tools
         # 组合时 max_tokens 被 RunnableBinding.__getattr__ 代理丢弃。
         invoke_kwargs: dict[str, Any] = {}
@@ -355,17 +363,8 @@ def _build_model_chain(
 
         同 ``_call_llm``：依赖装配步骤已填充 ``ctx.tools``。
         """
-        tools = ctx.tools
         retry_strategy = _resolve_retry_strategy(ctx.llm)
-        llm_with_tools = build_llm_with_tools(
-            llm=ctx.llm,
-            tools=tools,
-            use_structured_response=use_structured_response,
-            enable_parallel_tool_calls=enable_parallel_tool_calls,
-            use_tool_call_promotion=use_tool_call_promotion,
-            track_memory_source=track_memory_source,
-        )
-        llm_with_tools = _with_completion_callback(llm_with_tools)
+        llm_with_tools = _bind_model(ctx)
         # max_tokens 在 invoke 时传入，避免 bind(max_tokens) 与 bind_tools
         # 组合时 max_tokens 被 RunnableBinding.__getattr__ 代理丢弃。
         invoke_kwargs: dict[str, Any] = {}
@@ -490,7 +489,7 @@ def _build_model_chain(
     )
     if hook_runner is not None:
         model_chain = model_chain | RunnableLambda(_apply_model_post)
-    if track_memory_source:
+    if track_memory_source and not structured_output:
         model_chain = model_chain | RunnableLambda(_finalize_response, _afinalize_response)
     # 用重试包装 — 捕获所有 RETRYABLE_EXCEPTIONS
     retryable_model_chain = model_chain.with_retry(
@@ -506,9 +505,25 @@ def _build_model_chain(
     if hook_runner is not None:
         assembler = assembler | RunnableLambda(_apply_model_pre)
 
-    model_chain = assembler | retryable_model_chain.with_fallbacks(
-        [RunnableLambda(_exhaustion_fallback)],
-        exceptions_to_handle=(RetryError,),
+    if not structured_output:
+        return assembler | retryable_model_chain.with_fallbacks(
+            [RunnableLambda(_exhaustion_fallback)], exceptions_to_handle=(RetryError,)
+        )
+
+    # 结构化模式禁止耗尽后透传未校验响应。纠错复用原模型链，不重跑装配或 model_pre。
+    model_chain = assembler | retryable_model_chain.with_retry(
+        retry_if_exception_type=(StructuredOutputRetry,), stop_after_attempt=2, wait_exponential_jitter=False
     )
 
+    def emit(ctx):
+        dispatch_custom_event(CustomEventNames.ValidatedMessage.value, ctx.response)
+        return ctx
+
+    async def aemit(ctx):
+        await adispatch_custom_event(CustomEventNames.ValidatedMessage.value, ctx.response)
+        return ctx
+
+    if track_memory_source:
+        model_chain = model_chain | RunnableLambda(_finalize_response, _afinalize_response)
+    model_chain = model_chain | RunnableLambda(emit, aemit)
     return model_chain

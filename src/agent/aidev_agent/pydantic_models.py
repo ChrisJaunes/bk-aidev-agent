@@ -258,6 +258,14 @@ class HandoffSettings(BaseModel):
     )
 
 
+class StructuredOutputSettings(BaseModel):
+    """主智能体最终结果约束。显式配置优先于 BKAI_STRUCTURED_OUTPUT。"""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    json_schema: dict[str, Any] = Field(default_factory=dict)
+
+
 class ModelContextSettings(BaseModel):
     """模型上下文配置。
 
@@ -284,6 +292,7 @@ class ModelContextSettings(BaseModel):
     enable_judge_response: bool = Field(default=False, description="是否启用任务完成度评估")
     context_window: int = Field(default=16, description="上下文窗口轮数上限（user 消息条数），超限在装配期截断")
 
+    structured_output: StructuredOutputSettings | None = None
     handoff: HandoffSettings = Field(default_factory=HandoffSettings, description="Handoff 上下文压缩配置")
 
 
