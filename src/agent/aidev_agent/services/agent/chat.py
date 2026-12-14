@@ -26,6 +26,7 @@ from aidev_agent.api.bk_agent import BkAgentApi
 from aidev_agent.config import settings
 from aidev_agent.core.ag_ui.aidev_agent import AidevAGUIAgent
 from aidev_agent.core.ag_ui.events import ExtendToolCallResultEvent
+from aidev_agent.core.ag_ui.generative_ui import UIContract
 from aidev_agent.core.ag_ui.reference_documents import arrange_reference_history
 from aidev_agent.core.ag_ui.types import (
     AgentInput,
@@ -1073,6 +1074,9 @@ class ChatCompletionAgent(BaseModel):
             execute_kwargs.agent_code or self.memory_agent_code or ((self.agent_info or {}).get("agent_code") or "")
         )
         # U-06（48）：恢复到 294ff5d55——_get_agent 在 _execute 内构建，双参签名（无 agent_e/cfg）。
+        ui_contract = UIContract.for_request(self.agent_info, execute_kwargs)
+        if ui_contract:
+            messages = ui_contract.prepare_messages(messages)
         agent_e, cfg = self._get_agent(messages, execute_kwargs=execute_kwargs)
         cfg.setdefault("configurable", {})
         cfg["configurable"]["thread_id"] = self.thread_id
@@ -1094,6 +1098,8 @@ class ChatCompletionAgent(BaseModel):
         if execute_kwargs.stream:
             if execute_kwargs.legacy_streaming:
                 return self._stream_with_legacy(agent_e, cfg, state, messages)
+            if ui_contract:
+                return self._stream(agent_e, cfg, state, messages, execute_kwargs, ui_contract=ui_contract)
             return self._stream(agent_e, cfg, state, messages, execute_kwargs)
 
         from aidev_agent.services.resume_events import uses_resume_event_stream
@@ -1314,6 +1320,8 @@ class ChatCompletionAgent(BaseModel):
         state: dict[str, Any],
         messages: list[BaseMessage],
         execute_kwargs: ExecuteKwargs,
+        *,
+        ui_contract: UIContract | None = None,
     ) -> Generator[Any, None, None]:
         logger.info(
             "[ToolApproval] _stream: resume=%s, thread_id=%s",
@@ -1430,6 +1438,7 @@ class ChatCompletionAgent(BaseModel):
         # 8. agui_entry 构造（传 merged_cfg）
         agui_entry = AidevAGUIAgent(
             name="test_agui_agent",
+            ui_contract=ui_contract,
             graph=agent_e,
             event_handler=self.event_handler,
             config=merged_cfg,
