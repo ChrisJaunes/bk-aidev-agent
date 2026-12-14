@@ -1,0 +1,46 @@
+--- a/publish-template/src/views/ChatWindow.vue
++++ b/publish-template/src/views/ChatWindow.vue
+@@ -164,3 +164,7 @@
+             </section>
++            <div v-if="alarmPreview" role="status" style="position:fixed;top:80px;right:32px;z-index:2000;background:white;color:#313238;padding:18px;border-left:4px solid #3a84ff;box-shadow:0 4px 18px #0002">
++              {{ alarmPreview }} <button type="button" @click="alarmPreview=''">关闭详情</button>
++            </div>
+             <ChatBot
++              :generative-ui="buttonRuntime"
+               ref="chatBotRef"
+@@ -199,2 +203,31 @@
+
++  import { createGenerativeUI } from "@blueking/chat-x/generative-ui/vue"
++  import { compatibleCatalog as catalog, renderMessage } from "../../../ai-blueking/packages/chat-x/local-buttons.mjs"
++  const alarmPreview = ref("")
++  const alarmSummary = (id: string) => id === "ALM-2048" ? "支付服务 P99 870ms，阈值 500ms" : id === "ALM-3072" ? "库存服务 P99 610ms，阈值 500ms" : "暂无模拟记录"
++  let sendingFollowup = false
++  const buttonRuntime = createGenerativeUI({
++    catalog,
++    actions: {
++      "monitor.openAlarm": ({alarmId}) => { alarmPreview.value = "模拟详情 · " + alarmId + " · " + alarmSummary(alarmId) },
++      sendMessage: async (params) => {
++        const chat = chatBotRef.value
++        if (!chat || sendingFollowup) throw new Error("当前无法发送")
++        const message = renderMessage(params)
++        sendingFollowup = true
++        try {
++          alarmPreview.value = ""
++          await chat.sendMessage(message)
++        } finally {
++          sendingFollowup = false
++        }
++      },
++      // 仅用于历史卡片，新契约不再导出这个动作。
++      "monitor.analyzeAlarm": async ({alarmId}) => {
++        if (!chatBotRef.value) throw new Error("聊天未就绪")
++        alarmPreview.value = ""
++        await chatBotRef.value.sendMessage("请仅用一句话分析模拟告警 " + alarmId + "（" + alarmSummary(alarmId) + "），给出一个排查建议。不调用工具，不生成界面。")
++      }
++    }
++  })
+   const AsideToggleIcon = defineComponent({
+@@ -530,2 +563,3 @@
+   const handleSessionSwitched = (session: ISession | null) => {
++    alarmPreview.value = ""
+     if (editingCode.value && editingCode.value !== session?.sessionCode) {
