@@ -43,6 +43,7 @@ from .event_builders import (
     resolve_tool_call_target,
 )
 from .events import ExtendToolCallStartEvent
+from .generative_ui import UIContract, UIEventFilter
 from .reference_documents import reference_documents_for_display
 from .types import (
     AgentInput,
@@ -74,6 +75,8 @@ class AidevAGUIAgent(LangGraphAGUIAgent):
     注意：BaseSessionWriter 处理 CUSTOM（含会话专用名）与 RUN_ERROR 等；RAW 路径已删除（死代码，AG-UI 路径从不构造 RawEvent）
     """
 
+    _ui_filter: UIEventFilter | None = None
+
     def __init__(
         self,
         *,
@@ -84,6 +87,7 @@ class AidevAGUIAgent(LangGraphAGUIAgent):
         tools: dict[str, StructuredTool] | None = None,
         event_handler: Callable[[BaseEvent], None] | None = None,
         cancel_checker: Callable[[], bool] | None = None,
+        ui_contract: UIContract | None = None,
         mcp_fetch_failures: list[dict] | None = None,
         approve_result: ApproveResultLiteral | None = None,
         approval_interrupts: list[dict] | None = None,
@@ -100,6 +104,7 @@ class AidevAGUIAgent(LangGraphAGUIAgent):
             cancel_checker=cancel_checker,
             interrupt_processor=interrupt_processor,
         )
+        self._ui_filter = UIEventFilter(ui_contract) if ui_contract else None
         self._tool_mapping = tools or {}
         self._event_handler = event_handler
         self._suppressed_tool_call_ids: set[str] = set()
@@ -379,8 +384,9 @@ class AidevAGUIAgent(LangGraphAGUIAgent):
                     state_messages=replayable_messages,
                     tools_mapping=self._tool_mapping,
                 ):
-                    yield encoder.encode(ev)
-                    event_count += 1
+                    for filtered in self._filter_ui_event(ev):
+                        yield encoder.encode(filtered)
+                        event_count += 1
                 logger.info(
                     "[ResumeReplay] streamed %d incremental events from checkpoint fragment, thread_id=%s",
                     event_count,
@@ -441,7 +447,14 @@ class AidevAGUIAgent(LangGraphAGUIAgent):
                 for out in self._route_tool_call_event(ev, is_ontoolend_source):
                     yield out
                 continue
-            yield ev
+            for filtered in self._filter_ui_event(ev):
+                yield filtered
+
+    def _filter_ui_event(self, event: BaseEvent) -> Generator[BaseEvent, None, None]:
+        if self._ui_filter:
+            yield from self._ui_filter.process(event)
+        else:
+            yield event
 
     def _route_tool_call_event(self, ev: BaseEvent, is_ontoolend_source: bool) -> Generator[BaseEvent, None, None]:
         """``tool_call`` 代理的三元组按真实目标判定：流式路径缓冲到 END 拿全参数，OnToolEnd 补发按模型原调用还原。"""
