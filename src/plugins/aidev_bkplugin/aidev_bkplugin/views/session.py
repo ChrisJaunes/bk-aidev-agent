@@ -18,12 +18,14 @@ from bkapi_client_core.exceptions import HTTPResponseError
 from blueapps.core.exceptions import ClientBlueException, ResourceNotFound, ServerBlueException
 from django.conf import settings
 from django.http import HttpResponse
+from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.parsers import FileUploadParser, MultiPartParser
 from rest_framework.views import Response
 
 from aidev_bkplugin.constants import AGUI_PROTOCOL_VERSION, DEFAULT_SESSION_PAGE, DEFAULT_SESSION_PAGE_SIZE
 from aidev_bkplugin.services.agent_session import SessionManager
+from aidev_bkplugin.services.recommended_questions import recommend_questions
 from aidev_bkplugin.services.session_images import sign_history_markdown_images
 from aidev_bkplugin.utils import is_local_dev
 from aidev_bkplugin.views.base import PluginResourceManager, PluginViewSet, logger, resolve_tenant_id
@@ -38,6 +40,10 @@ def _parse_positive_int(value, default):
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= 1 else default
+
+
+class RecommendQuestionsSerializer(serializers.Serializer):
+    session_code = serializers.RegexField(r"^[\w-]+$", max_length=255)
 
 
 class ChatSessionViewSet(PluginViewSet):
@@ -92,6 +98,17 @@ class ChatSessionViewSet(PluginViewSet):
     def retrieve(self, request, pk, **kwargs):
         result = self.client.api.retrieve_chat_session(path_params={"session_code": pk})
         return Response(data=result["data"])
+
+    @action(["POST"], url_path="recommend_questions", detail=False)
+    def recommend_questions(self, request):
+        serializer = RecommendQuestionsSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        session_code = serializer.validated_data["session_code"]
+        headers = {"X-BKAIDEV-USER": self.get_username()}
+        api = self.client.api
+        api.retrieve_chat_session(path_params={"session_code": session_code}, headers=headers)
+        records = api.get_chat_session_contents(params={"session_code": session_code}, headers=headers)["data"]
+        return Response(recommend_questions(records or [], session_code, self.get_resource_manager()))
 
     @action(["POST"], url_path="ai_rename", detail=True)
     def ai_rename(self, request, pk, **kwargs):

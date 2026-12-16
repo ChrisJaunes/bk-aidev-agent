@@ -505,3 +505,73 @@ def test_chat_steer_rejects_unauthorized_model_before_publishing(monkeypatch):
     with pytest.raises(ValidationError):
         _view(steer_mod.ChatSteerViewSet, MagicMock()).create(_request(data=data))
     handler.publish_current_control.assert_not_called()
+
+
+def test_recommend_questions_uses_visible_history_and_fast_model(monkeypatch):
+    from aidev_bkplugin.services.recommended_questions import ChatModel
+
+    api = MagicMock()
+    api.get_chat_session_contents.return_value = {
+        "data": [
+            {"role": "system", "content": "hidden"},
+            {"role": "user", "content": [{"type": "text", "text": "你好"}, {"type": "image_url", "url": "url"}]},
+            {"role": "tool", "content": "secret"},
+            {"role": "assistant", "content": "<think>reason</think>可以查询告警"},
+        ]
+    }
+    view = _view(session_mod.ChatSessionViewSet, api)
+    rm = view.get_resource_manager()
+    rm.get_agent_config.return_value.fast_llm = "fast"
+    setup = MagicMock()
+    monkeypatch.setattr(ChatModel, "get_setup_instance", setup)
+    setup.return_value.invoke.return_value.content = '```json\n[" 一 ", "一", "二", "三", "四"]\n```'
+    result = view.recommend_questions(_request(data={"session_code": "s1"}))
+    assert result.data == ["一", "二", "三"]
+    headers = {"X-BKAIDEV-USER": "alice"}
+    api.retrieve_chat_session.assert_called_once_with(path_params={"session_code": "s1"}, headers=headers)
+    api.get_chat_session_contents.assert_called_once_with(params={"session_code": "s1"}, headers=headers)
+    assert setup.call_args.kwargs["model"] == "fast"
+    setup.return_value.invoke.assert_called_once()
+    context = setup.return_value.invoke.call_args.args[0][-1][1]
+    assert "你好" in context and "可以查询告警" in context
+    assert all(value not in context for value in ["hidden", "secret", "reason", "url"])
+
+
+@pytest.mark.parametrize("data", [{}, {"session_code": " "}, {"session_code": "../other"}])
+def test_recommend_questions_validates_code(data):
+    api = MagicMock()
+    with pytest.raises(session_mod.serializers.ValidationError):
+        _view(session_mod.ChatSessionViewSet, api).recommend_questions(_request(data=data))
+    assert not api.mock_calls
+
+
+def test_recommend_questions_denied_session():
+    api = MagicMock()
+    api.retrieve_chat_session.side_effect = PermissionError
+    with pytest.raises(PermissionError):
+        _view(session_mod.ChatSessionViewSet, api).recommend_questions(_request(data={"session_code": "s1"}))
+    api.get_chat_session_contents.assert_not_called()
+
+
+@pytest.mark.parametrize("output", ["not json", '["一","二","二"]', '{"message":"error"}', TimeoutError()])
+def test_recommend_questions_invalid_output_or_timeout(monkeypatch, output):
+    from aidev_bkplugin.services.recommended_questions import ChatModel
+
+    api = MagicMock()
+    view = _view(session_mod.ChatSessionViewSet, api)
+    api.get_chat_session_contents.return_value = {"data": [{"role": "user", "content": "你好"}]}
+    setup = MagicMock()
+    monkeypatch.setattr(ChatModel, "get_setup_instance", setup)
+    if isinstance(output, Exception):
+        setup.return_value.invoke.side_effect = output
+    else:
+        setup.return_value.invoke.return_value.content = output
+    assert view.recommend_questions(_request(data={"session_code": "s1"})).data == []
+
+
+def test_recommend_questions_empty_session_skips_model():
+    api = MagicMock()
+    api.get_chat_session_contents.return_value = {"data": []}
+    view = _view(session_mod.ChatSessionViewSet, api)
+    assert view.recommend_questions(_request(data={"session_code": "s1"})).data == []
+    view.get_resource_manager().get_agent_config.assert_not_called()
