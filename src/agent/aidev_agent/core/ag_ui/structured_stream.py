@@ -1,4 +1,4 @@
-"""从结构化候选响应中提取业务工具分片。两个流协议共享相同的过滤边界。"""
+"""为 AG-UI 提取结构化候选响应中的业务工具分片。"""
 
 from collections.abc import Iterator
 

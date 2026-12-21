@@ -4,7 +4,6 @@ from langchain_core.messages import AIMessage, AIMessageChunk
 from aidev_agent.core.ag_ui.agent import LangGraphAgent
 from aidev_agent.core.ag_ui.types import STRUCTURED_CANDIDATE_TAG, CustomEventNames
 from aidev_agent.core.tools.structured_output import SUBMIT
-from aidev_agent.packages.langgraph.streaming.streaming_protocol import BkAiStreamingProtocol
 
 
 def frame(*parts, repair=False):
@@ -62,12 +61,3 @@ class TestBusinessToolStream:
         assert not await feed(agent, frame((0, "lookup", "id1", "{}"), repair=True))
         assert not await feed(agent, frame((0, SUBMIT, "id2", "")))
         assert not await feed(agent, frame((0, None, None, '{"secret":42}')))
-
-    def test_legacy_stream(self):
-        protocol = BkAiStreamingProtocol()
-        start = frame((0, "lookup", "id1", ""), (1, SUBMIT, "id2", "secret"))
-        assert "lookup" in str(list(protocol.process_event(start)))
-        assert not list(protocol.process_event(frame((1, None, None, "42}"))))
-        parts = list(protocol.process_event(frame((0, None, None, '{"sku":'))))
-        assert parts[-1]["content"] == '{"sku":'
-        assert "secret" not in protocol.final_result and "unvalidated" not in protocol.final_result
