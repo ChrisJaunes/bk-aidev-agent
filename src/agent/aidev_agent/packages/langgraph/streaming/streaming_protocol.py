@@ -33,6 +33,7 @@ from langchain_core.runnables.schema import StreamEvent
 from typing_extensions import NotRequired
 
 from aidev_agent.config import settings
+from aidev_agent.core.ag_ui.structured_stream import BusinessToolStream
 from aidev_agent.core.ag_ui.types import STRUCTURED_CANDIDATE_TAG, CustomEventNames, CustomMessageType
 from aidev_agent.enums import StreamEventType
 from aidev_agent.utils import Empty
@@ -120,6 +121,7 @@ class BkAiStreamingProtocol:
         self.max_cache_length = max_cache_length
 
         # 运行时状态
+        self._business_stream = BusinessToolStream()
         self.run_info: defaultdict[str, dict] = defaultdict(dict)
         self.final_result: str = ""
         self.non_think_content: str = ""
@@ -306,7 +308,10 @@ class BkAiStreamingProtocol:
         Returns:
             转换后的前端事件，如果不需要输出则返回 None
         """
-        if item != Empty and STRUCTURED_CANDIDATE_TAG in item.get("tags", []):
+        if item != Empty and STRUCTURED_CANDIDATE_TAG in (item.get("tags") or []):
+            for chunk in self._business_stream.chunks(item):
+                if self.front_end_display and not self.skip_thought:
+                    yield from self.handle_on_chat_model_stream(chunk)
             return
         if (
             item != Empty

@@ -293,7 +293,10 @@ def _build_model_chain(
         )
         if structured_output:
             ctx.model_chain_state.model_attempts += 1
-            bound = bound.with_config(tags=[STRUCTURED_CANDIDATE_TAG])
+            bound = bound.with_config(
+                tags=[STRUCTURED_CANDIDATE_TAG],
+                metadata={"structured_output_repair": ctx.model_chain_state.repairing_output},
+            )
         return _with_completion_callback(bound)
 
     def _call_llm(ctx: ProcessorContext) -> ProcessorContext:

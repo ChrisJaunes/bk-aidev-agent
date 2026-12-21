@@ -50,6 +50,7 @@ from .event_builders import (
 from .events import (
     ExtendThinkingEndEvent,
 )
+from .structured_stream import BusinessToolStream
 from .types import (
     CONTEXT_COMPRESSION_TAG,
     STRUCTURED_CANDIDATE_TAG,
@@ -133,6 +134,9 @@ class LangGraphAgent:
         self.graph = graph
         self.config = config or {}
         self.messages_in_process: MessagesInProgressRecord = {}
+        self._business_stream = BusinessToolStream()
+        self._streamed_call_ids: set[str] = set()
+        self._open_tool_streams: dict[str, list[str]] = {}
         self.active_run: RunMetadata | None = None
         self.constant_schema_keys = ["messages", "tools"]
         self.front_end_display = True
@@ -200,6 +204,9 @@ class LangGraphAgent:
             "cancel_run_error_emitted": False,
         }
         self.active_run = INITIAL_ACTIVE_RUN
+        self._streamed_call_ids.clear()
+        self._open_tool_streams.clear()
+        self._business_stream.calls.clear()
 
         self.active_run["manually_emitted_state"] = None
 
@@ -563,7 +570,7 @@ class LangGraphAgent:
         event: Any,
         state: State,  # noqa: ARG002
     ) -> AsyncGenerator[BaseEvent, None]:
-        if event.get("metadata", {}).get("ptc_internal") is True or STRUCTURED_CANDIDATE_TAG in event.get("tags", []):
+        if event.get("metadata", {}).get("ptc_internal") is True:
             return
         event_type = event.get("event")
         # 上下文压缩的内部 LLM 调用不向前端展示，也不落库
@@ -571,6 +578,21 @@ class LangGraphAgent:
             LangGraphEventTypes.OnChatModelStream,
             LangGraphEventTypes.OnChatModelEnd,
         ) and CONTEXT_COMPRESSION_TAG in (event.get("tags") or []):
+            return
+        if STRUCTURED_CANDIDATE_TAG in (event.get("tags") or []):
+            for chunk in self._business_stream.chunks(event):
+                filtered = {**event, "data": {"chunk": chunk}}
+                call_id = chunk.tool_call_chunks[0]["id"]
+                async for ev in self._handle_on_chat_model_stream_event(filtered, stream_key=call_id):
+                    if isinstance(ev, ToolCallStartEvent):
+                        self._streamed_call_ids.add(ev.tool_call_id)
+                        self._open_tool_streams.setdefault(event.get("run_id"), []).append(ev.tool_call_id)
+                    yield ev
+            if event_type == LangGraphEventTypes.OnChatModelEnd:
+                # 并行参数可以交错到达，仅结束当前模型调用的工具流，候选响应不落库。
+                for call_id in self._open_tool_streams.pop(event.get("run_id"), []):
+                    self.messages_in_process.pop(call_id, None)
+                    yield ToolCallEndEvent(tool_call_id=call_id, raw_event={**event, "data": {}})
             return
         if event_type == LangGraphEventTypes.OnChatModelStream:
             async for ev in self._handle_on_chat_model_stream_event(event):
@@ -585,7 +607,9 @@ class LangGraphAgent:
             async for ev in self._handle_on_tool_end_event(event):
                 yield ev
 
-    async def _handle_on_chat_model_stream_event(self, event: Any) -> AsyncGenerator[BaseEvent, None]:
+    async def _handle_on_chat_model_stream_event(
+        self, event: Any, *, stream_key: str | None = None
+    ) -> AsyncGenerator[BaseEvent, None]:
         """协调器：解析 chunk → ctx + thinking/PredictState + 按 event 类型分发到子方法。"""
         # 当 front_end_display 为 False 时，跳过OnChatModelStream事件
         if not self.front_end_display:
@@ -599,7 +623,8 @@ class LangGraphAgent:
         if chunk.response_metadata.get("finish_reason") and not message_content:
             return
 
-        current_stream = self.get_message_in_progress(self.active_run["id"])
+        stream_key = stream_key or self.active_run["id"]
+        current_stream = self.get_message_in_progress(stream_key)
         has_current_stream = bool(current_stream and current_stream.get("id"))
         tool_call_data = event["data"]["chunk"].tool_call_chunks[0] if event["data"]["chunk"].tool_call_chunks else None
         predict_state_metadata = event["metadata"].get("predict_state", [])
@@ -667,6 +692,7 @@ class LangGraphAgent:
             )
 
         ctx = {
+            "stream_key": stream_key,
             "current_stream": current_stream,
             "has_current_stream": has_current_stream,
             "tool_call_data": tool_call_data,
@@ -745,14 +771,14 @@ class LangGraphAgent:
             raw_event=event,
         )
         self.set_message_in_progress(
-            self.active_run["id"],
+            ctx["stream_key"],
             MessageInProgress(
                 id=event["data"]["chunk"].id,
                 tool_call_id=tool_call_data["id"],
                 tool_call_name=tool_call_data["name"],
             ),
         )
-        current_stream = self.get_message_in_progress(self.active_run["id"])
+        current_stream = self.get_message_in_progress(ctx["stream_key"])
         if tool_call_data.get("args"):
             yield ToolCallArgsEvent(
                 type=EventType.TOOL_CALL_ARGS,
@@ -842,7 +868,11 @@ class LangGraphAgent:
             output = event["data"]
             if not self.front_end_display:
                 return
+            # 文本协议和未返回分片的模型仍需补发完整工具调用。
+            streamed, self._streamed_call_ids = self._streamed_call_ids, set()
             for call in output.tool_calls:
+                if call["id"] in streamed or not event.get("metadata", {}).get("emit-tool-calls", True):
+                    continue
                 self.active_run["has_function_streaming"] = True
                 yield ToolCallStartEvent(
                     tool_call_id=call["id"], tool_call_name=call["name"], parent_message_id=output.id
