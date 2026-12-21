@@ -63,6 +63,7 @@ class ModelChainState:
     处理模型响应异常（空内容、仅思考响应、截断等）。
     """
 
+    model_attempts: int = 0
     repairing_output: bool = False
     empty_content_retries: int = 0
     thinking_prefill_retries: int = 0
@@ -257,10 +258,6 @@ class RecoveryException(Exception):
     def __init__(self, response: AIMessage, message: str = ""):
         self.response = response
         super().__init__(message or self.__class__.__name__)
-
-
-class StructuredOutputRetry(RecoveryException):
-    """单独的一次纠错，不消耗普通模型重试次数。"""
 
 
 class RecoveryRetryableException(RecoveryException):

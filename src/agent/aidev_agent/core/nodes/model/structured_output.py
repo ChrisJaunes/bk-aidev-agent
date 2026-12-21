@@ -53,13 +53,13 @@ class StructuredOutputValidator:
             raise StructuredOutputError(f"{error.json_path}: {error.message[:256]}")
         return data
 
-    def validate(self, response: AIMessage) -> tuple[dict, AIMessage]:
+    def validate(self, response: AIMessage) -> AIMessage:
         try:
             data = self._parse(response)
             content = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         except (ValueError, TypeError) as exc:
             raise StructuredOutputError(f"结构化输出校验失败：{exc}") from exc
-        return data, AIMessage(
+        return AIMessage(
             content=content,
             id=response.id or str(uuid4()),
             usage_metadata=response.usage_metadata,

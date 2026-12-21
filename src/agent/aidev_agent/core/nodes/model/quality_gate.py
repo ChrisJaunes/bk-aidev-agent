@@ -35,7 +35,6 @@ from .pydantic_models import (
     RecoveryNudgeError,
     RecoveryPrefillError,
     RecoveryRetryError,
-    StructuredOutputRetry,
     TruncationError,
 )
 from .structured_output import StructuredOutputValidator
@@ -441,13 +440,13 @@ class QualityGate:
     # ------------------------------------------------------------------
 
     def _validate_output(self, ctx: ProcessorContext) -> ProcessorContext:
-        """校验最终提交。纠错采用独立预算，只保留输出工具。"""
+        """在模型重试预算内最多纠错一次，纠错期间只保留输出工具。"""
         response = ctx.response
         recovery = ctx.model_chain_state
         try:
-            data, message = self.output_validator.validate(response)
+            ctx.response = self.output_validator.validate(response)
         except StructuredOutputError as exc:
-            if recovery.repairing_output:
+            if recovery.repairing_output or recovery.model_attempts > recovery.max_retries:
                 raise
             recovery.repairing_output = True
             ctx.tools = [tool for tool in ctx.tools if tool.name == SUBMIT]
@@ -457,9 +456,7 @@ class QualityGate:
                     content=f"上次提交：{candidate}\n{exc}。请根据已有信息修正，只提交最终结果，不要调用业务工具。"
                 )
             )
-            raise StructuredOutputRetry(response, str(exc)) from exc
-        ctx.metadata["structured_response"] = data
-        ctx.response = message
+            raise RecoveryRetryError(response, str(exc)) from exc
         return ctx
 
     def __call__(self, ctx: ProcessorContext) -> ProcessorContext:
@@ -484,7 +481,6 @@ class QualityGate:
         if route == ResponseRoute.TOOL_EXECUTION:
             if self.output_validator:
                 # 混合调用只保留业务工具，丢弃草稿和过早提交的结果。
-                ctx.metadata["structured_response"] = None
                 ctx.response = AIMessage(
                     content="",
                     tool_calls=[call for call in response.tool_calls if call["name"] != SUBMIT],

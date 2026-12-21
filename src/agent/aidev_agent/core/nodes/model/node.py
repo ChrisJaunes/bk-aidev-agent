@@ -96,8 +96,6 @@ def _build_node_result(ctx: ProcessorContext) -> Dict[str, Any]:
     因此仅在中间件写入 ``_handoff_state_update`` 时附带 handoff 键。
     """
     result: Dict[str, Any] = {"messages": [*ctx.metadata.get("_handoff_messages", []), ctx.response]}
-    if "structured_response" in ctx.metadata:
-        result["structured_response"] = ctx.metadata["structured_response"]
     handoff_update = ctx.metadata.get("_handoff_state_update")
     if handoff_update is not None:
         result["handoff"] = handoff_update

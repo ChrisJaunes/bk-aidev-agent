@@ -51,7 +51,6 @@ from .pydantic_models import (
     ProcessorContext,
     RecoveryRetryError,
     RetryableRateLimitError,
-    StructuredOutputRetry,
 )
 from .quality_gate import QualityGate
 from .utils import has_content_after_think_block, promote_plain_text_tool_call_message
@@ -293,6 +292,7 @@ def _build_model_chain(
             require_tool=structured_output,
         )
         if structured_output:
+            ctx.model_chain_state.model_attempts += 1
             bound = bound.with_config(tags=[STRUCTURED_CANDIDATE_TAG])
         return _with_completion_callback(bound)
 
@@ -489,7 +489,7 @@ def _build_model_chain(
     )
     if hook_runner is not None:
         model_chain = model_chain | RunnableLambda(_apply_model_post)
-    if track_memory_source and not structured_output:
+    if track_memory_source:
         model_chain = model_chain | RunnableLambda(_finalize_response, _afinalize_response)
     # 用重试包装 — 捕获所有 RETRYABLE_EXCEPTIONS
     retryable_model_chain = model_chain.with_retry(
@@ -510,11 +510,6 @@ def _build_model_chain(
             [RunnableLambda(_exhaustion_fallback)], exceptions_to_handle=(RetryError,)
         )
 
-    # 结构化模式禁止耗尽后透传未校验响应。纠错复用原模型链，不重跑装配或 model_pre。
-    model_chain = assembler | retryable_model_chain.with_retry(
-        retry_if_exception_type=(StructuredOutputRetry,), stop_after_attempt=2, wait_exponential_jitter=False
-    )
-
     def emit(ctx):
         dispatch_custom_event(CustomEventNames.ValidatedMessage.value, ctx.response)
         return ctx
@@ -523,7 +518,5 @@ def _build_model_chain(
         await adispatch_custom_event(CustomEventNames.ValidatedMessage.value, ctx.response)
         return ctx
 
-    if track_memory_source:
-        model_chain = model_chain | RunnableLambda(_finalize_response, _afinalize_response)
-    model_chain = model_chain | RunnableLambda(emit, aemit)
-    return model_chain
+    # 结构化模式不使用返回最后一次响应的兜底，避免透传未通过校验的内容。
+    return assembler | retryable_model_chain | RunnableLambda(emit, aemit)

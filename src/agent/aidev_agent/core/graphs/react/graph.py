@@ -157,7 +157,6 @@ class DefaultState(TypedDict):
     # Handoff 压缩状态（摘要、覆盖偏移、压缩轮次），随 checkpoint 持久化
     handoff: dict
     personal_memory: dict
-    structured_response: dict | None
 
 
 class KnowledgeInputState(TypedDict):

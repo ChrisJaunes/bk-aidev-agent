@@ -100,7 +100,8 @@ async def stream(model, seen):
     assert SUBMIT not in str(writes)
     assert [json.loads(e["delta"]) for e in events if e["type"] == "TEXT_MESSAGE_CONTENT"] == [EXPECTED]
     state = await graph.aget_state(cfg)
-    assert state.values["structured_response"] == EXPECTED
+    assert "structured_response" not in state.values
+    assert json.loads(state.values["messages"][-1].content) == EXPECTED
 
 
 class TestStructuredOutput:
@@ -117,6 +118,21 @@ class TestStructuredOutput:
         )
         valid = AIMessage(content="", tool_calls=[call(SUBMIT, EXPECTED)])
         await stream(FakeModel(responses=[mixed, invalid, valid]), [])
+
+    @pytest.mark.parametrize(("budget", "attempts"), [(0, 1), (1, 2), (5, 2)])
+    def test_correction_respects_retry_budget(self, monkeypatch, budget, attempts):
+        monkeypatch.setenv("MODEL_MAX_RETRIES", str(budget))
+        calls = []
+
+        class RecordingModel(FakeModel):
+            def bind_tools(self, tools, **kwargs):
+                calls.append([t.name for t in tools])
+                return self
+
+        graph, cfg = build(RecordingModel(responses=[AIMessage(content="{}")]), [])
+        with pytest.raises(StructuredOutputError, match="items"):
+            graph.invoke({"messages": [HumanMessage(content=QUESTION)]}, cfg)
+        assert len(calls) == attempts
 
     def test_fail_closed(self):
         graph, cfg = build(FakeModel(responses=[AIMessage(content='{"items":[{}]}')]), [])
@@ -182,18 +198,18 @@ class TestStructuredOutput:
         graph, cfg = build(model, seen, hooks=hooks, agent_type="deepseek")
         state = graph.invoke({"messages": [HumanMessage(content=QUESTION)]}, cfg)
         assert seen == ["AX7"]
-        assert state["structured_response"] == EXPECTED
+        assert json.loads(state["messages"][-1].content) == EXPECTED
         assert len(prompts) == 2
         assert all("literal {{ 2 + 2 }}" in msgs[0].content for msgs in prompts)
         assert all("literal" not in msgs[-1].content for msgs in prompts)
 
-    def test_post_hook_preserves_gate_result(self):
+    def test_post_hook_can_replace_message(self):
         changed = {"items": [{**EXPECTED["items"][0], "count": 12}]}
         hooks = HookSet({HookPoint.MODEL_POST: [lambda ctx: AIMessage(content=json.dumps(changed))]})
         model = FakeModel(responses=[AIMessage(content=json.dumps(EXPECTED))])
         graph, cfg = build(model, [], hooks=hooks)
         result = graph.invoke({"messages": [HumanMessage(content=QUESTION)]}, cfg)
-        assert result["structured_response"] == EXPECTED
+        assert "structured_response" not in result
         assert json.loads(result["messages"][-1].content) == changed
 
     def test_disabled(self):
@@ -222,7 +238,7 @@ class TestStructuredOutput:
     def test_valid_text(self):
         graph, cfg = build(FakeModel(responses=[AIMessage(content=json.dumps(EXPECTED))]), [])
         state = graph.invoke({"messages": [HumanMessage(content=QUESTION)]}, cfg)
-        assert state["structured_response"] == EXPECTED
+        assert "structured_response" not in state
         assert json.loads(state["messages"][-1].content) == EXPECTED
 
     @pytest.mark.e2e
