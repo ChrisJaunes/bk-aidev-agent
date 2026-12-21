@@ -1648,9 +1648,9 @@ class ReActAgentBuilder:
         else:
             model_tools = [t for t in tools if not lazy_catalog.is_deferred(t.name)]
 
-        options: dict[str, Any] = {}
+        model_node_options: dict[str, Any] = {}
         if lazy_catalog is not None:
-            options["extra_template_middlewares"] = [ToolDirectoryMiddleware(catalog=lazy_catalog)]
+            model_node_options["extra_template_middlewares"] = [ToolDirectoryMiddleware(catalog=lazy_catalog)]
         # 显式开关优先，进程环境变量只对根智能体生效，不影响委托任务。
         output = self._model_context_options.structured_output if self._model_context_options else None
         if output is None and self._execute_kwargs.spawn_depth == 0 and (raw := os.getenv("BKAI_STRUCTURED_OUTPUT")):
@@ -1658,7 +1658,7 @@ class ReActAgentBuilder:
         if output and output.enabled:
             if any(tool.name == SUBMIT for tool in tools):
                 raise ValueError(f"结构化输出保留工具名 {SUBMIT}")
-            options["output_schema"] = output.json_schema
+            model_node_options["output_schema"] = output.json_schema
             if not use_structured_response:
                 # 仅向模型声明最终提交，不注册到 ToolNode、PTC 或延迟加载目录。
                 model_tools = [*model_tools, build_structured_output_tool(output.json_schema)]
@@ -1668,7 +1668,7 @@ class ReActAgentBuilder:
             "non_thinking_llm": non_thinking_llm,
             "judge_llm": judge_llm,
             "tools": model_tools,
-            "node_options_kwargs": options or None,
+            "node_options_kwargs": model_node_options or None,
         }
         if hook_runner is not None:
             model_node_kwargs["hook_runner"] = hook_runner
