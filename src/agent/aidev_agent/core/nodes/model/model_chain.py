@@ -33,7 +33,7 @@ from openai import RateLimitError
 from tenacity import RetryError
 
 from aidev_agent.config import settings
-from aidev_agent.core.ag_ui.types import STRUCTURED_CANDIDATE_TAG, CustomEventNames, SessionPersistenceEventNames
+from aidev_agent.core.ag_ui.types import CustomEventNames, SessionPersistenceEventNames
 from aidev_agent.core.hook.protocol import HookRetry
 from aidev_agent.packages.langchain_core.output_parsers import StructuredOutputToToolMessageParser
 from aidev_agent.packages.opentelemetry.context_obs import measure_context, observe_assembly
@@ -293,10 +293,8 @@ def _build_model_chain(
         )
         if structured_output:
             ctx.model_chain_state.model_attempts += 1
-            bound = bound.with_config(
-                tags=[STRUCTURED_CANDIDATE_TAG],
-                metadata={"structured_output_repair": ctx.model_chain_state.repairing_output},
-            )
+            # 保留原生工具流，正文与持久化使用质量门禁处理后的消息。
+            bound = bound.with_config(metadata={"emit-messages": False, "defer-model-end": True})
         return _with_completion_callback(bound)
 
     def _call_llm(ctx: ProcessorContext) -> ProcessorContext:

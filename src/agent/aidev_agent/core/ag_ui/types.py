@@ -24,7 +24,6 @@ from typing_extensions import NotRequired
 
 # 上下文压缩等内部 LLM 调用的 run tag：AG-UI 消费端据此丢弃其模型流事件
 CONTEXT_COMPRESSION_TAG = "context_compression"
-STRUCTURED_CANDIDATE_TAG = "aidev_structured_candidate"
 
 
 class LangGraphEventTypes(str, Enum):

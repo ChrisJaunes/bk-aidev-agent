@@ -3,7 +3,8 @@ import os
 
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -93,7 +94,8 @@ async def stream(model, seen):
     events, graph, cfg, writes = await collect(model, seen)
     assert not [e.get("message") for e in events if e["type"] == "RUN_ERROR"]
     assert events[-1]["type"] == "RUN_FINISHED"
-    assert [e["toolCallName"] for e in events if e["type"] == "TOOL_CALL_START"] == ["lookup_stock"]
+    names = [e["toolCallName"] for e in events if e["type"] == "TOOL_CALL_START"]
+    assert [name for name in names if name != SUBMIT] == ["lookup_stock"]
     assert seen == ["AX7"]
     assert len(writes) == 2
     assert json.loads(writes[-1]["content"]) == EXPECTED
@@ -108,6 +110,25 @@ class TestStructuredOutput:
     @pytest.fixture(autouse=True)
     def config(self, monkeypatch):
         monkeypatch.setenv("BKAI_STRUCTURED_OUTPUT", json.dumps({"enabled": True, "json_schema": SCHEMA}))
+
+    async def test_native_tool_stream(self):
+        class StreamingModel(FakeModel):
+            async def _astream(self, messages, **kwargs):
+                final = isinstance(messages[-1], ToolMessage)
+                name = SUBMIT if final else "lookup_stock"
+                args = json.dumps(EXPECTED if final else {"sku": "AX7"})
+                for i, part in enumerate((args[:4], args[4:])):
+                    delta = dict(name=None if i else name, id=None if i else f"call_{name}", index=0, args=part)
+                    yield ChatGenerationChunk(message=AIMessageChunk(content="", tool_call_chunks=[delta]))
+
+        events, _, _, writes = await collect(StreamingModel(responses=[]), [])
+        assert events[-1]["type"] == "RUN_FINISHED"
+        assert [e["toolCallName"] for e in events if e["type"] == "TOOL_CALL_START"] == ["lookup_stock", SUBMIT]
+        args = [e["delta"] for e in events if e["type"] == "TOOL_CALL_ARGS" and e["toolCallId"] == "call_lookup_stock"]
+        assert len(args) == 2 and json.loads("".join(args)) == {"sku": "AX7"}
+        assert [json.loads(e["delta"]) for e in events if e["type"] == "TEXT_MESSAGE_CONTENT"] == [EXPECTED]
+        assert len(writes) == 2 and SUBMIT not in str(writes)
+        assert json.loads(writes[-1]["content"]) == EXPECTED
 
     async def test_mixed_and_correction(self):
         mixed = AIMessage(
