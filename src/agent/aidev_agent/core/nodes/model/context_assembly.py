@@ -184,6 +184,15 @@ class ContextAssembly:
         # 模板渲染早于变量装配，先注入同一实例缓存，让两条管道共享跨轮次数据。
         ctx.assembly_cache = self._cache
         self._template_pipeline.execute(ctx)
+        goals = getattr((ctx.config or {}).get("configurable", {}).get("execute_kwargs"), "_goals", None)
+        if goals and goals.text:
+            variable = "{{ current_goal }}" if ctx.prompt_slots.template_format == "jinja2" else "{current_goal}"
+            ctx.prompt_slots.human += (
+                "\n当前用户目标全文（替代旧版本）："
+                + variable
+                + "\n保留用户补充要求。用 TaskCreate 的 tasks 数组一次创建已确定的步骤，按返回的 task_id 用 TaskUpdate 的 tasks 数组批量更新同时发生的状态变化。交付前逐项核对最新目标、补充要求和实际产物，说明结果及验收依据。"
+            )
+
         if ctx.assembly_cache is not None:
             self._cache = ctx.assembly_cache
 
@@ -194,6 +203,8 @@ class ContextAssembly:
         if ctx.chat_prompt_template is None:
             raise RuntimeError("chat_prompt_template is not set")
 
+        if goals and goals.text:
+            ctx.chat_prompt_template = ctx.chat_prompt_template.partial(current_goal=goals.text)
         return ctx.chat_prompt_template
 
     def get_chat_prompt_variables(self, ctx: ProcessorContext) -> Dict[str, Any]:

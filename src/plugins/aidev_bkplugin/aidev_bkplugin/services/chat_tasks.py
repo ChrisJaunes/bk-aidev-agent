@@ -9,16 +9,25 @@ from aidev_agent.enums import SessionsStatus
 from aidev_agent.pydantic_models import ExecuteKwargs
 from aidev_agent.services.messages_handler import GeneratorStreamingHelper
 from aidev_agent.services.messages_handler.factory import message_handler_factory
-from aidev_agent.services.messages_handler.producer import ProducerOnlyRunner, run_producer_inline
+from aidev_agent.services.messages_handler.producer import (
+    ProducerOnlyRunner,
+    run_producer_inline,
+)
 from aidev_agent.services.resume_events import uses_resume_event_stream
 from aidev_agent.utils.tracing import recording_span
 from celery import shared_task
 from django.conf import settings
 from django.db import close_old_connections
 
-from aidev_bkplugin.services.agent_builder import AgentBuilder, LLMOverrideResourceManager
+from aidev_bkplugin.services.agent_builder import (
+    AgentBuilder,
+    LLMOverrideResourceManager,
+)
 from aidev_bkplugin.services.agent_execution import AgentExecutor
-from aidev_bkplugin.services.background_dispatch import attach_trace_context, detach_trace_context
+from aidev_bkplugin.services.background_dispatch import (
+    attach_trace_context,
+    detach_trace_context,
+)
 from aidev_bkplugin.services.producer_dispatch import (
     CHAT_TASK_NAME,
     ChatExecutionSpec,
@@ -67,6 +76,9 @@ def run_chat_producer(task_id: str, spec: dict, expires_at: float) -> None:
             send_chat_reply(execution_spec, task_id, kind="result", result=result)
     except Exception as exc:
         if execution_spec is not None:
+            from .goals import failed
+
+            failed(execution_spec.execute_kwargs.get("goal_binding"))
             send_chat_reply(execution_spec, task_id, kind="error", error=type(exc).__name__)
         raise
     finally:

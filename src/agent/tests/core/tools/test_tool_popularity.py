@@ -134,7 +134,10 @@ async def test_pinned_skill_and_proxy_task_update(enabled, tmp_path):
             {
                 "name": "tool_call",
                 "id": "create",
-                "args": {"name": "TaskCreate", "arguments": {"subject": "test", "description": "create task"}},
+                "args": {
+                    "name": "TaskCreate",
+                    "arguments": {"tasks": [{"subject": "test", "description": "create task"}]},
+                },
             },
         ],
     )

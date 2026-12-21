@@ -83,3 +83,20 @@ class EventDelivery(models.Model):
             models.UniqueConstraint(fields=["subscription", "event_id"], name="unique_event_delivery"),
         ]
         indexes = [models.Index(fields=["status", "available_at"], name="event_delivery_ready")]
+
+
+class GoalSession(models.Model):
+    """One serialized producer binding per tenant, app, caller and session."""
+
+    key = models.CharField(primary_key=True, max_length=64)
+    run_id = models.CharField(max_length=64, default="")
+    current = models.JSONField(default=dict)
+    checkpoint = models.JSONField(default=dict)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class GoalCommand(models.Model):
+    key = models.CharField(primary_key=True, max_length=64)
+    session = models.ForeignKey(GoalSession, on_delete=models.CASCADE)
+    fingerprint = models.CharField(max_length=64)
+    receipt = models.JSONField(default=dict)

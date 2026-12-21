@@ -31,26 +31,45 @@ class SteeringController:
         self.model_provider = model_provider
         self.run: SteeringRun | None = None
         self.attached = False
+        self.goals = None
+        self.halted = False
+        self.reenter_model = False
 
     def update(self, state):
         runtime = self.run
-        if runtime is None:
+        if runtime is None and self.goals is None:
             return {}, []
         last = state["messages"][-1]
         calls = last.tool_calls if isinstance(last, AIMessage) else []
-        inputs = runtime.drain(close=isinstance(last, AIMessage) and not calls)
+        self.reenter_model = bool(self.goals and self.goals.first and self.goals.manual)
+        inputs = (
+            runtime.drain(close=not self.reenter_model and isinstance(last, AIMessage) and not calls) if runtime else []
+        )
+        update, events, accepted = {}, [], []
+        if self.goals:
+            update, events, inputs, self.halted = self.goals.boundary(state, inputs)
+        for item in inputs:
+            message_id = uuid.uuid5(uuid.NAMESPACE_URL, f"steer:{runtime.run_id}:{item['message_id']}").hex
+            if self.goals and not self.goals.apply(item, message_id, events, update):
+                continue
+            accepted.append(item)
+        inputs = accepted
         results = (
             [
                 ToolMessage(
                     id=f"steer-skip-{call['id']}",
                     tool_call_id=call["id"],
                     name=call["name"],
-                    content="Not executed: new user input arrived before dispatch. Reassess whether this tool is needed.",
+                    content=(
+                        "Not executed: goal paused before dispatch. Reassess this call when resuming."
+                        if self.halted
+                        else "Not executed: new user input arrived before dispatch. Reassess whether this tool is needed."
+                    ),
                     additional_kwargs={"steering_skipped": True},
                 )
                 for call in calls
             ]
-            if inputs
+            if inputs or self.halted
             else []
         )
         messages = [
@@ -61,7 +80,7 @@ class SteeringController:
             )
             for item in inputs
         ]
-        events = [("on_tool_node_finish", result) for result in results]
+        events[:0] = [("on_tool_node_finish", result) for result in results]
         for item in inputs:
             if not item.get("configuration"):
                 continue
@@ -74,18 +93,27 @@ class SteeringController:
             except ValueError as exc:
                 value.update(status="rejected", code=str(exc))
             events.append(("run_model_status", value))
-        for message in messages:
+        for message, item in zip(messages, inputs):
+            events.extend(item.get("before", []))
             events.append(
                 (
                     CustomEventNames.OnUserMessage.value,
                     {
-                        "message": {"id": message.id, "role": "user", "content": message.content},
+                        "message": {
+                            "id": message.id,
+                            "role": "user",
+                            "content": message.content,
+                            **item.get("display", {}),
+                        },
                         "run_id": runtime.run_id,
                         "input_id": message.additional_kwargs["steering_input"],
                     },
                 )
             )
-        return ({"messages": [*results, *messages]} if inputs else {}), events
+            events.extend(item.get("after", []))
+        if results or messages:
+            update["messages"] = [*results, *messages]
+        return update, events
 
 
 def build_input_gate(controller: SteeringController):

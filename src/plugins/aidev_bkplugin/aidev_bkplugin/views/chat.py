@@ -14,7 +14,9 @@ from aidev_agent.services.messages_handler import (
     StreamAttachUnavailableError,
     StreamCancelledError,
 )
-from aidev_agent.services.messages_handler.streaming_helper import GeneratorStreamingHelper
+from aidev_agent.services.messages_handler.streaming_helper import (
+    GeneratorStreamingHelper,
+)
 from blueapps.core.exceptions import ClientBlueException
 from django.conf import settings
 from django.http.response import StreamingHttpResponse
@@ -22,12 +24,21 @@ from rest_framework.views import Response
 
 from aidev_bkplugin.packages.drf.renderers import get_response_trace_id
 from aidev_bkplugin.serializers.chat_completion import ChatCompletionRequestSerializer
+from aidev_bkplugin.services import goals
 from aidev_bkplugin.services.agent_helpers import AgentHelper
 from aidev_bkplugin.services.agent_session import SessionManager
 from aidev_bkplugin.services.chat_tasks_inline import ChatInlineDispatcher
 from aidev_bkplugin.services.chat_tracing import chat_request_span
-from aidev_bkplugin.services.producer_dispatch import ChatDispatcher, ChatExecutionSpec, StreamLookupError
-from aidev_bkplugin.views.base import IgnoreClientContentNegotiation, PluginViewSet, logger
+from aidev_bkplugin.services.producer_dispatch import (
+    ChatDispatcher,
+    ChatExecutionSpec,
+    StreamLookupError,
+)
+from aidev_bkplugin.views.base import (
+    IgnoreClientContentNegotiation,
+    PluginViewSet,
+    logger,
+)
 
 
 class ChatCompletionViewSet(PluginViewSet):
@@ -100,13 +111,27 @@ class ChatCompletionViewSet(PluginViewSet):
 
             logger.info(f"resolved agent_type={agent_type}, version={execute_kwargs.version}")
 
+            if (execute_kwargs.goal_action or execute_kwargs.goal_mode != "keep") and (
+                not goals.enabled()
+                or agent_type == AgentType.FLOW.value
+                or not execute_kwargs.stream
+                or not session_code
+                or execute_kwargs.legacy_streaming
+                or _input
+                or thread_id
+                or execute_kwargs.persist_input
+                or execute_kwargs.resume
+            ):
+                return Response({"code": "GOAL_INVALID_START"}, status=409)
             if agent_type == AgentType.FLOW.value:
                 # flow agent 的 thread_id → session_code 转换：仅在调用方传了 thread_id
                 # 但未传 session_code 时触发；_handle_flow_agent 只接受 session_code。
                 if thread_id and not session_code:
                     try:
                         session_code = SessionManager(
-                            username=username, agent_code=agent_code, resource_manager=rm
+                            username=username,
+                            agent_code=agent_code,
+                            resource_manager=rm,
                         ).get_or_create_by_thread_id(thread_id, channel_type=self.channel_type)
                         execute_kwargs.session_code = session_code
                         logger.info(
@@ -115,7 +140,10 @@ class ChatCompletionViewSet(PluginViewSet):
                             session_code,
                         )
                     except Exception:
-                        logger.exception("[FLOW_AGENT] Failed to resolve session_code from thread_id=%s", thread_id)
+                        logger.exception(
+                            "[FLOW_AGENT] Failed to resolve session_code from thread_id=%s",
+                            thread_id,
+                        )
                 turn_id = self._save_user_input(session_code, username, _input, rm, turn_id)
                 if hasattr(execute_kwargs, "turn_id"):
                     execute_kwargs.turn_id = turn_id
@@ -170,7 +198,10 @@ class ChatCompletionViewSet(PluginViewSet):
                 if not history:
                     raise ClientBlueException(message="input or chat_history is required when using thread_id")
                 session_code, turn_id = manager.prepare_chat_history(
-                    data["thread_id"], history, turn_id=turn_id, channel_type=self.channel_type
+                    data["thread_id"],
+                    history,
+                    turn_id=turn_id,
+                    channel_type=self.channel_type,
                 )
                 # The supplied final user message is already persisted in the session.
                 execute_kwargs.input = ""
@@ -188,6 +219,34 @@ class ChatCompletionViewSet(PluginViewSet):
                     logger.exception("Failed to persist Chat model selection")
         execute_kwargs.session_code = session_code
         execute_kwargs.turn_id = turn_id
+        if (
+            goals.enabled()
+            and session_code
+            and execute_kwargs.stream
+            and execute_kwargs.stream_mode != "attach"
+            and not execute_kwargs.legacy_streaming
+            and not data["thread_id"]
+        ):
+            from aidev_agent.services.messages_handler.factory import (
+                message_handler_factory,
+            )
+
+            session = manager.retrieve_session(session_code)
+            if not session:
+                return Response({"code": "GOAL_SESSION_MISSING"}, status=409)
+            try:
+                duplicate = goals.bind(
+                    goals.scope(resources, username, session_code),
+                    execute_kwargs,
+                    manager,
+                    message_handler_factory.get(),
+                    session=session,
+                )
+                if duplicate:
+                    return Response(duplicate)
+                turn_id = execute_kwargs.turn_id
+            except goals.Conflict as exc:
+                return exc.response()
         spec = ChatExecutionSpec(
             app_code=resources.app_code,
             tenant_id=resources.tenant_id,
@@ -204,14 +263,25 @@ class ChatCompletionViewSet(PluginViewSet):
         dispatcher_cls = ChatDispatcher if use_celery else ChatInlineDispatcher
         try:
             output = dispatcher_cls(spec).execute(execute_kwargs)
+        except goals.Conflict as exc:
+            goals.failed(execute_kwargs.goal_binding)
+            return exc.response()
         except StreamAttachUnavailableError as exc:
+            goals.failed(execute_kwargs.goal_binding)
             return Response({"code": "409", "message": str(exc)}, status=409)
         except StreamLookupError as exc:
+            goals.failed(execute_kwargs.goal_binding)
             logger.exception("Failed to check Chat replay stream")
             return Response({"code": "503", "message": str(exc)}, status=503)
+        except Exception:
+            goals.failed(execute_kwargs.goal_binding)
+            raise
         if execute_kwargs.stream:
             return self.streaming_response(
-                output, session_code=session_code, username=username, version=execute_kwargs.version
+                output,
+                session_code=session_code,
+                username=username,
+                version=execute_kwargs.version,
             )
         return Response(output)
 
@@ -238,7 +308,10 @@ class ChatCompletionViewSet(PluginViewSet):
 
     @staticmethod
     def _resolve_turn_id(
-        session_code: str, username: str, resource_manager: Optional[ResourceManagerProtocol] = None, turn_id: str = ""
+        session_code: str,
+        username: str,
+        resource_manager: Optional[ResourceManagerProtocol] = None,
+        turn_id: str = "",
     ) -> str:
         """用户消息已由 SDK 落库时，从最近一条 user 内容继承 turn_id。"""
         if turn_id:
@@ -310,7 +383,9 @@ class ChatCompletionViewSet(PluginViewSet):
         # FlowAgentCompletionAgent.resume_from_node，触发 flow_agent_restart 和后续
         # flow_agent_update 状态推送；使用后一次性清除标记，否则（无标记）起新 bkflow 任务。
         session_manager = SessionManager(
-            username=username, agent_code=resource_manager.get_agent_code(), resource_manager=resource_manager
+            username=username,
+            agent_code=resource_manager.get_agent_code(),
+            resource_manager=resource_manager,
         )
         task_id = None
         resume_action: str = ""
@@ -337,7 +412,10 @@ class ChatCompletionViewSet(PluginViewSet):
                 try:
                     session_manager.set_flow_resume_pending(session_code, False)
                 except Exception:
-                    logger.exception("[FLOW_AGENT] 清除 resume_pending 失败: session_code=%s", session_code)
+                    logger.exception(
+                        "[FLOW_AGENT] 清除 resume_pending 失败: session_code=%s",
+                        session_code,
+                    )
         flow_start_params = dict(data["flow_start_params"])
         # serializer 已用 FloatField 校验，此处仅做 None → 默认值 回落
         poll_interval = (
@@ -465,7 +543,11 @@ class ChatCompletionViewSet(PluginViewSet):
                 event_handler.set_streaming_finished()
 
     def streaming_response(
-        self, generator, session_code: str = "", username: str | None = None, version: str | None = None
+        self,
+        generator,
+        session_code: str = "",
+        username: str | None = None,
+        version: str | None = None,
     ):
         sr = StreamingHttpResponse(generator)
         sr.headers["Cache-Control"] = "no-cache"

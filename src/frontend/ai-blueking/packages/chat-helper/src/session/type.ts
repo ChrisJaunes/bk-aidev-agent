@@ -68,6 +68,7 @@ export interface ISession<ITool = unknown, IAnchorPathResources = unknown> {
     }[];
   };
   sessionProperty?: {
+    goalInfo?: import('../agent/goals').GoalInfo | null;
     isAutoCalcPrompt?: boolean;
     isAutoClear?: boolean;
     labels?: string[];
@@ -102,6 +103,7 @@ export interface ISessionApi<IToolApi = unknown, IAnchorPathResourcesApi = unkno
     }[];
   };
   session_property?: {
+    goal_info?: import('../agent/goals').GoalInfo | null;
     is_auto_clac_prompt?: boolean;
     is_auto_clear?: boolean;
     labels?: string[];

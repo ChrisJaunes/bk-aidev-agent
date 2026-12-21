@@ -245,6 +245,7 @@
             @submit="handleShortcutRenderSubmit"
           />
           <template v-else>
+            <slot name="goal" />
             <ChatInput
               ref="chatInputRef"
               v-model:cite="cite"
@@ -412,6 +413,7 @@
   };
   const TabPanel = Tab.TabPanel;
   const slots = defineSlots<{
+    goal?: () => VNode | VNode[] | undefined;
     codeHeader: (props: { language: string; token: Token[] }) => null | undefined | VNode;
     default: (props: {
       commonTippyOptions?: AITippyProps;

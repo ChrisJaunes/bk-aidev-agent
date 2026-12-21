@@ -60,7 +60,7 @@ def test_task_create_updates_state():
     tool_calls = [
         {
             "name": "TaskCreate",
-            "args": {"subject": "Test task", "description": "A test task"},
+            "args": {"tasks": [{"subject": "Test task", "description": "A test task"}]},
             "id": "call_1",
             "type": "tool_call",
         }
@@ -84,7 +84,7 @@ def test_task_create_then_update_state():
     create_calls = [
         {
             "name": "TaskCreate",
-            "args": {"subject": "Task to update", "description": "Will be updated"},
+            "args": {"tasks": [{"subject": "Task to update", "description": "Will be updated"}]},
             "id": "call_create",
             "type": "tool_call",
         }
@@ -95,13 +95,13 @@ def test_task_create_then_update_state():
     create_result = create_graph.invoke({"messages": [], "task_list": None}, config=config)
 
     assert create_result.get("task_list") is not None
-    task_id = create_result["task_list"][0].task_id
+    task_id = json.loads(create_result["messages"][-1].content)["tasks"][0]["task_id"]
 
     # 步骤 2：更新任务
     update_calls = [
         {
             "name": "TaskUpdate",
-            "args": {"task_id": task_id, "status": "in_progress"},
+            "args": {"tasks": [{"task_id": task_id, "status": "in_progress"}]},
             "id": "call_update",
             "type": "tool_call",
         }
@@ -188,7 +188,7 @@ def test_multiple_task_creates_accumulate():
     call1 = [
         {
             "name": "TaskCreate",
-            "args": {"subject": "First task", "description": "desc 1"},
+            "args": {"tasks": [{"subject": "First task", "description": "desc 1"}]},
             "id": "call_1",
             "type": "tool_call",
         }
@@ -204,7 +204,7 @@ def test_multiple_task_creates_accumulate():
     call2 = [
         {
             "name": "TaskCreate",
-            "args": {"subject": "Second task", "description": "desc 2"},
+            "args": {"tasks": [{"subject": "Second task", "description": "desc 2"}]},
             "id": "call_2",
             "type": "tool_call",
         }
@@ -227,7 +227,7 @@ def test_task_update_with_dependencies():
     update_calls = [
         {
             "name": "TaskUpdate",
-            "args": {"task_id": "2", "add_blocked_by": ["1"]},
+            "args": {"tasks": [{"task_id": "2", "add_blocked_by": ["1"]}]},
             "id": "call_dep",
             "type": "tool_call",
         }
@@ -247,13 +247,59 @@ def test_task_update_with_dependencies():
 def test_parallel_task_creates_merge():
     """同一步的多个 TaskCreate 合并进 task_list。"""
     tool_calls = [
-        {"name": "TaskCreate", "args": {"subject": "Task A", "description": "a"}, "id": "call_a", "type": "tool_call"},
-        {"name": "TaskCreate", "args": {"subject": "Task B", "description": "b"}, "id": "call_b", "type": "tool_call"},
+        {
+            "name": "TaskCreate",
+            "args": {
+                "tasks": [
+                    {"subject": "Task A", "description": "first"},
+                    {"subject": "Task A2", "description": "second"},
+                ]
+            },
+            "id": "call_a",
+            "type": "tool_call",
+        },
+        {
+            "name": "TaskCreate",
+            "args": {
+                "tasks": [
+                    {"subject": "Task B", "description": "first"},
+                    {"subject": "Task B2", "description": "second"},
+                ]
+            },
+            "id": "call_b",
+            "type": "tool_call",
+        },
     ]
     graph = _build_test_graph(tool_calls)
     result = graph.invoke(
         {"messages": [], "task_list": None},
         config={"configurable": {"thread_id": "test-parallel-create"}},
     )
-    assert {task.subject for task in result["task_list"]} == {"Task A", "Task B"}
-    assert len({task.task_id for task in result["task_list"]}) == 2
+    assert {task.subject for task in result["task_list"]} == {"Task A", "Task B", "Task A2", "Task B2"}
+    assert len({task.task_id for task in result["task_list"]}) == 4
+
+
+def test_batch_create_ids_round_trip():
+    tasks = [
+        {"subject": "计算 18+27", "description": "加法验算", "metadata": {"step": 1}},
+        {"subject": "计算 14×8", "description": "乘法验算", "owner": "alice"},
+    ]
+    calls = [{"name": "TaskCreate", "args": {"tasks": tasks}, "id": "chatcmpl-tool-abc", "type": "tool_call"}]
+    config = {"configurable": {"thread_id": "batch"}}
+    result = _build_test_graph(calls).invoke({"messages": [], "task_list": []}, config)
+    messages = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert len(messages) == 1 and messages[0].tool_call_id == "chatcmpl-tool-abc"
+    created = json.loads(messages[0].content)["tasks"]
+    assert [t["subject"] for t in created] == [t["subject"] for t in tasks]
+    ids = [t["task_id"] for t in created]
+    assert len(set(ids)) == 2
+    assert ids == [t.task_id for t in result["task_list"]]
+    assert result["task_list"][0].metadata == {"step": 1}
+    assert result["task_list"][1].owner == "alice"
+    changes = [{"task_id": ids[1], "status": "in_progress"}, {"task_id": ids[0], "status": "completed"}]
+    update = [{"name": "TaskUpdate", "args": {"tasks": changes}, "id": "u", "type": "tool_call"}]
+    changed = _build_test_graph(update).invoke({"messages": [], "task_list": result["task_list"]}, config)
+    replies = [m for m in changed["messages"] if isinstance(m, ToolMessage)]
+    assert len(replies) == 1 and replies[0].tool_call_id == "u"
+    assert json.loads(replies[0].content) == {"tasks": changes}
+    assert [t.status.value for t in changed["task_list"]] == ["completed", "in_progress"]

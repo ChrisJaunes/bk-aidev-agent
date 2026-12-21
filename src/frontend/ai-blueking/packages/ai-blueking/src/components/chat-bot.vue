@@ -72,6 +72,12 @@
           v-bind="slotProps"
         />
       </template>
+      <template #goal>
+        <GoalPanel
+          v-if="chatHelper?.agent?.info?.value?.goalProtocol === 3"
+          :helper="chatHelper"
+        />
+      </template>
       <template #message="slotProps">
         <!-- 消费方提供了 #message slot 时，优先使用消费方的渲染 -->
         <slot
@@ -90,6 +96,7 @@
 </template>
 
 <script setup lang="ts">
+  import GoalPanel from './goal-panel.vue';
   import { type VNode, computed, h, ref, useSlots, watch } from 'vue';
 
   import { ChatContainer, ChatInput, MessageRender } from '@blueking/chat-x';
@@ -109,7 +116,13 @@
 
   import type { IShortcut } from '../manager/business/types';
   import type { IChatHelper, IRequestOptions } from '../types';
-  import type { ChatBotEmits, ChatBotExpose, ChatBotProps, ChatMessageSlotProps, MessageToolsTippyOptions } from './types';
+  import type {
+    ChatBotEmits,
+    ChatBotExpose,
+    ChatBotProps,
+    ChatMessageSlotProps,
+    MessageToolsTippyOptions,
+  } from './types';
   import type { ILlmItem, ISupportUpload } from '@blueking/chat-helper';
   import type {
     CustomBkFlowTab,

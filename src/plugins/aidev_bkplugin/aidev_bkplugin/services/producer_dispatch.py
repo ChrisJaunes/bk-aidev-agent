@@ -14,7 +14,10 @@ from aidev_agent.services.messages_handler import (
     StreamAttachUnavailableError,
 )
 from aidev_agent.services.messages_handler.factory import message_handler_factory
-from aidev_agent.services.messages_handler.rabbitmq_stream import RabbitMQStreamMessageHandler, StreamReadError
+from aidev_agent.services.messages_handler.rabbitmq_stream import (
+    RabbitMQStreamMessageHandler,
+    StreamReadError,
+)
 from aidev_agent.utils.tracing import propagated_trace_context, recording_span
 from celery import current_app
 from django.conf import settings
@@ -88,6 +91,8 @@ class ChatDispatcher:
     def execute(self, execute_kwargs):
         handler = message_handler_factory.get()
         if isinstance(handler, InMemoryQueueMessageHandler) or not handler.supports_replay_from_start():
+            if execute_kwargs.stream_mode == "attach":
+                raise StreamAttachUnavailableError("当前后端不支持共享流回放")
             raise ValueError("Celery Chat requires a shared replay message backend")
         spec = self.spec.model_copy(deep=True)
         spec.execute_kwargs = execute_kwargs.model_dump(mode="json")

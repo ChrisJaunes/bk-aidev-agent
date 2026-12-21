@@ -53,6 +53,7 @@ export const transferSessionApi2Session = (data: ISessionApi): ISession => {
         }
       : undefined,
     sessionProperty: {
+      goalInfo: data.session_property?.goal_info,
       isAutoClear: data.session_property?.is_auto_clear,
       isAutoCalcPrompt: data.session_property?.is_auto_clac_prompt,
       labels: data.session_property?.labels,

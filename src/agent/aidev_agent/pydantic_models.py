@@ -22,6 +22,14 @@ from aidev_agent.enums import FineGrainedScoreType, IndependentQueryMode, normal
 class ExecuteKwargs(BaseModel):
     stream: bool = False
     enable_steering: bool = True
+    goal_mode: Literal["enable", "keep", "cancel"] = "keep"
+    goal_action: Literal["continue", "retry"] | None = None
+    goal_id: str = ""
+    expected_goal_version: StrictInt | None = Field(default=None, gt=0)
+    previous_run_id: str = ""
+    command_id: str = ""
+    goal_binding: str = ""
+    _goals: Any = PrivateAttr(default=None)
     stream_mode: Literal["start", "attach"] = Field(
         default="start",
         description="流式请求模式：start 可创建生产者，attach 仅回放/接管已有流",

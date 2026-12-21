@@ -22,7 +22,9 @@ from aidev_agent.services.resume_events import uses_resume_event_stream
 # 未安装时 trace context 注入降级为 no-op，其余流程不受影响。
 try:
     from opentelemetry import trace
-    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+    from opentelemetry.trace.propagation.tracecontext import (
+        TraceContextTextMapPropagator,
+    )
 except ImportError:
     trace = None
     TraceContextTextMapPropagator = None
@@ -66,6 +68,10 @@ class AgentExecutor:
         turn_id: str = "",
     ):
         if execute_kwargs.stream:
+            if execute_kwargs.goal_binding:
+                from .goals import prepare
+
+                prepare(agent_instance, execute_kwargs, self.session_manager)
             generator = agent_instance.execute(execute_kwargs)
             event_handler = getattr(agent_instance, "event_handler", None)
             # AG-UI 流式由 BaseSessionWriter 按事件落库；legacy 流式在 wrap_generator 结束时汇总写回

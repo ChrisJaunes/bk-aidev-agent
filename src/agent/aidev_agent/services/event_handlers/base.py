@@ -373,6 +373,10 @@ class BaseSessionWriter(ABC):
         }
         if event.role == PromptRole.USER.value:
             source = event.raw_event if isinstance(event.raw_event, dict) else {}
+            if (source.get("data") or {}).get("message", {}).get("goal_saved"):
+                self._streaming_messages.pop(message_id)
+                self._written_message_ids.add(message_id)
+                return
             self._streaming_messages[message_id]["input_id"] = (source.get("data") or {}).get("input_id")
 
     def handle_text_message_content(self, event: TextMessageContentEvent) -> None:

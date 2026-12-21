@@ -7,6 +7,7 @@ from rest_framework.decorators import action
 from rest_framework.views import Response
 
 from aidev_bkplugin.serializers.agent import AgentInfoSerializer
+from aidev_bkplugin.services import goals
 from aidev_bkplugin.services.agent_config import AgentConfigFetcher
 from aidev_bkplugin.services.agent_helpers import AgentHelper
 from aidev_bkplugin.utils import is_local_dev, set_user_access_token
@@ -61,6 +62,11 @@ class AgentInfoViewSet(PluginViewSet):
         steer = AgentCapability.SESSION_STEER.value
         if isinstance(capabilities, dict) and capabilities.get(steer) is True and not _supports_session_steer():
             agent_info["capabilities"] = {**capabilities, steer: False}
+        if goals.enabled() and agent_info.get("agent_type") != "flow" and _supports_session_steer():
+            agent_info["capabilities"] = {
+                **(agent_info.get("capabilities") or {}),
+                "goal_protocol": 3,
+            }
         return Response(data=agent_info)
 
     @action(detail=False, methods=["GET"], url_path="ping", url_name="ping")

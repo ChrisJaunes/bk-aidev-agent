@@ -1039,6 +1039,10 @@ class ReActAgentBuilder:
                 builtin_tools.append(make_read_image_tool(self._runtime_backend_resolver, self._vision_llm))
                 logger.info("[ReActAgentBuilder] 视觉模型已配置，图片识别工具已添加到工具列表")
 
+        goals = getattr(getattr(self, "_steering_controller", None), "goals", None)
+        if goals and goals.explicit:
+            self.enable_task(True)
+
         # 加载 Task 工具
         if self._enable_task:
             builtin_tools.extend(get_task_tools())
@@ -1525,7 +1529,11 @@ class ReActAgentBuilder:
             graph.add_conditional_edges(
                 "steer",
                 lambda state: (
-                    self._should_continue(state) if isinstance(state["messages"][-1], AIMessage) else "model"
+                    "end"
+                    if controller.halted
+                    else self._should_continue(state)
+                    if not controller.reenter_model and isinstance(state["messages"][-1], AIMessage)
+                    else "model"
                 ),
                 {"model": "model", "pv_node": "pv_node" if tool_node else end_node, "end": end_node},
             )
@@ -1680,7 +1688,11 @@ class ReActAgentBuilder:
             # 并行工具会在同一步各写一份 task_list，必须用 reducer 合并。
             _TaskState = TypedDict(
                 "_TaskState",
-                {"task_list": Annotated[Optional[List[TeamTaskRecord]], merge_task_list]},
+                {
+                    "goal_run_id": str,
+                    "goal_accepted_run": str,
+                    "task_list": Annotated[List[TeamTaskRecord], merge_task_list],
+                },
             )
 
         # 定制 ReAct chat prompt template

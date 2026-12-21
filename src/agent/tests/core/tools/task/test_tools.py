@@ -9,8 +9,11 @@ import json
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
-from aidev_agent.core.tools.task import TeamTaskRecord, TeamTaskStatus, get_task_tools, merge_task_list
+import pytest
 from langgraph.types import Command
+from pydantic import ValidationError
+
+from aidev_agent.core.tools.task import TeamTaskRecord, TeamTaskStatus, get_task_tools, merge_task_list
 
 
 @dataclass
@@ -51,16 +54,19 @@ def test_task_create_creates_and_returns_task_id():
     create_tool = next(t for t in tools if t.name == "TaskCreate")
 
     runtime = make_runtime()
-    result = create_tool.func(subject="Fix bug", description="Fix the authentication bug", runtime=runtime)
+    result = create_tool.func(
+        tasks=[dict(subject="Fix bug", description="Fix the authentication bug")], runtime=runtime
+    )
 
     task_list = _extract_task_list(result)
     assert len(task_list) == 1
     assert task_list[0].subject == "Fix bug"
     assert task_list[0].status == TeamTaskStatus.PENDING
 
-    content = _extract_content(result)
-    assert "created" in content.lower()
-    assert "Fix bug" in content
+    content = json.loads(_extract_content(result))
+    assert content == {"tasks": [{"task_id": task_list[0].task_id, "subject": "Fix bug", "status": "pending"}]}
+    assert task_list[0].task_id.startswith("task_")
+    assert runtime.tool_call_id not in task_list[0].task_id
 
 
 def test_task_create_with_active_form_and_owner():
@@ -69,10 +75,7 @@ def test_task_create_with_active_form_and_owner():
 
     runtime = make_runtime()
     result = create_tool.func(
-        subject="Run tests",
-        description="Run the test suite",
-        active_form="Running tests",
-        owner="alice",
+        tasks=[dict(subject="Run tests", description="Run the test suite", active_form="Running tests", owner="alice")],
         runtime=runtime,
     )
 
@@ -81,20 +84,20 @@ def test_task_create_with_active_form_and_owner():
     assert task_list[0].owner == "alice"
 
 
-def test_task_create_increments_id():
+def test_task_create_reports_only_new_ids():
     tools = get_task_tools()
     create_tool = next(t for t in tools if t.name == "TaskCreate")
 
     runtime = make_runtime()
-    r1 = create_tool.func(subject="Task 1", description="desc 1", runtime=runtime)
+    r1 = create_tool.func(tasks=[dict(subject="Task 1", description="desc 1")], runtime=runtime)
     task_list_1 = _extract_task_list(r1)
 
     runtime2 = make_runtime(task_list=task_list_1)
-    r2 = create_tool.func(subject="Task 2", description="desc 2", runtime=runtime2)
+    r2 = create_tool.func(tasks=[dict(subject="Task 2", description="desc 2")], runtime=runtime2)
     task_list_2 = _extract_task_list(r2)
 
-    assert task_list_1[0].task_id.split("~", 1)[0] == "1"
-    assert task_list_2[1].task_id.split("~", 1)[0] == "2"
+    returned = json.loads(_extract_content(r2))["tasks"]
+    assert [item["task_id"] for item in returned] == [task_list_2[1].task_id]
     assert task_list_1[0].task_id != task_list_2[1].task_id
 
 
@@ -105,17 +108,22 @@ def test_task_get_returns_full_details():
 
     runtime = make_runtime()
     r = create_tool.func(
-        subject="My task",
-        description="Detailed description",
-        active_form="Working on task",
-        owner="bob",
-        metadata={"priority": "high"},
+        tasks=[
+            dict(
+                subject="My task",
+                description="Detailed description",
+                active_form="Working on task",
+                owner="bob",
+                metadata={"priority": "high"},
+            )
+        ],
         runtime=runtime,
     )
     task_list = _extract_task_list(r)
 
     runtime2 = make_runtime(task_list=task_list)
-    result = get_tool.func(task_id=task_list[0].task_id, runtime=runtime2)
+    returned_id = json.loads(_extract_content(r))["tasks"][0]["task_id"]
+    result = get_tool.func(task_id=returned_id, runtime=runtime2)
 
     content = json.loads(_extract_content(result))
     assert content["task_id"] == task_list[0].task_id
@@ -144,12 +152,14 @@ def test_task_update_changes_status():
     update_tool = next(t for t in tools if t.name == "TaskUpdate")
 
     runtime = make_runtime()
-    r = create_tool.func(subject="My task", description="do something", runtime=runtime)
+    r = create_tool.func(tasks=[dict(subject="My task", description="do something")], runtime=runtime)
     task_list = _extract_task_list(r)
     task_id = task_list[0].task_id
 
     runtime2 = make_runtime(task_list=task_list)
-    update_result = update_tool.func(task_id=task_id, status="in_progress", owner="alice", runtime=runtime2)
+    update_result = update_tool.func(
+        tasks=[dict(task_id=task_id, status="in_progress", owner="alice")], runtime=runtime2
+    )
 
     updated_list = _extract_task_list(update_result)
     task = next(t for t in updated_list if t.task_id == task_id)
@@ -165,12 +175,12 @@ def test_task_update_deleted_status():
     list_tool = next(t for t in tools if t.name == "TaskList")
 
     runtime = make_runtime()
-    r = create_tool.func(subject="To delete", description="will be deleted", runtime=runtime)
+    r = create_tool.func(tasks=[dict(subject="To delete", description="will be deleted")], runtime=runtime)
     task_list = _extract_task_list(r)
     task_id = task_list[0].task_id
 
     runtime2 = make_runtime(task_list=task_list)
-    update_result = update_tool.func(task_id=task_id, status="deleted", runtime=runtime2)
+    update_result = update_tool.func(tasks=[dict(task_id=task_id, status="deleted")], runtime=runtime2)
     updated_list = _extract_task_list(update_result)
 
     # 已删除的任务不应出现在 TaskList 中
@@ -180,22 +190,34 @@ def test_task_update_deleted_status():
     assert len(content["tasks"]) == 0
 
 
-def test_task_update_invalid_status_returns_error():
-    tools = get_task_tools()
-    create_tool = next(t for t in tools if t.name == "TaskCreate")
-    update_tool = next(t for t in tools if t.name == "TaskUpdate")
+@pytest.mark.parametrize(
+    "tasks", [[], [{"task_id": "a", "status": "completed"}, {"task_id": "b", "status": "invalid_status"}]]
+)
+def test_task_update_rejects_invalid_batch(tasks):
+    update = next(t for t in get_task_tools() if t.name == "TaskUpdate")
+    with pytest.raises(ValidationError):
+        update.tool_call_schema.model_validate({"tasks": tasks})
 
-    runtime = make_runtime()
-    r = create_tool.func(subject="My task", description="do something", runtime=runtime)
-    task_list = _extract_task_list(r)
-    task_id = task_list[0].task_id
 
-    runtime2 = make_runtime(task_list=task_list)
-    result = update_tool.func(task_id=task_id, status="invalid_status", runtime=runtime2)
-
-    content = json.loads(_extract_content(result))
-    assert "error" in content
-    assert "Invalid status" in content["error"]
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"task_id": "a", "status": "deleted"},
+        {"task_id": "missing", "status": "completed"},
+        {"task_id": "b", "status": "skipped"},
+        {"task_id": "b", "add_blocks": ["missing"]},
+        {"task_id": "b"},
+    ],
+)
+def test_task_update_is_atomic(invalid):
+    update = next(t for t in get_task_tools() if t.name == "TaskUpdate")
+    existing = [TeamTaskRecord(task_id=k, subject=k) for k in ("a", "b")]
+    first = {"task_id": "a", "status": "completed", "add_blocks": ["b"]}
+    result = update.func(tasks=[first, invalid], runtime=make_runtime(existing))
+    assert "task_list" not in result.update
+    error = json.loads(_extract_content(result))
+    assert error["task_id"] == invalid["task_id"] and error["error"]
+    assert all(t.status == TeamTaskStatus.PENDING and not t.blocks and not t.blocked_by for t in existing)
 
 
 def test_task_update_nonexistent_returns_error():
@@ -203,7 +225,7 @@ def test_task_update_nonexistent_returns_error():
     update_tool = next(t for t in tools if t.name == "TaskUpdate")
 
     runtime = make_runtime()
-    result = update_tool.func(task_id="nonexistent", status="completed", runtime=runtime)
+    result = update_tool.func(tasks=[dict(task_id="nonexistent", status="completed")], runtime=runtime)
 
     content = json.loads(_extract_content(result))
     assert "error" in content
@@ -217,9 +239,7 @@ def test_task_update_metadata_merge():
 
     runtime = make_runtime()
     r = create_tool.func(
-        subject="Task with metadata",
-        description="desc",
-        metadata={"key1": "value1", "key2": "value2"},
+        tasks=[dict(subject="Task with metadata", description="desc", metadata={"key1": "value1", "key2": "value2"})],
         runtime=runtime,
     )
     task_list = _extract_task_list(r)
@@ -227,9 +247,7 @@ def test_task_update_metadata_merge():
 
     runtime2 = make_runtime(task_list=task_list)
     update_result = update_tool.func(
-        task_id=task_id,
-        metadata={"key2": None, "key3": "value3"},
-        runtime=runtime2,
+        tasks=[dict(task_id=task_id, metadata={"key2": None, "key3": "value3"})], runtime=runtime2
     )
 
     updated_list = _extract_task_list(update_result)
@@ -243,17 +261,17 @@ def test_task_update_dependencies():
     update_tool = next(t for t in tools if t.name == "TaskUpdate")
 
     runtime = make_runtime()
-    r1 = create_tool.func(subject="Task 1", description="first", runtime=runtime)
+    r1 = create_tool.func(tasks=[dict(subject="Task 1", description="first")], runtime=runtime)
     task_list = _extract_task_list(r1)
     task_id_1 = task_list[0].task_id
     runtime2 = make_runtime(task_list=task_list)
-    r2 = create_tool.func(subject="Task 2", description="second", runtime=runtime2)
+    r2 = create_tool.func(tasks=[dict(subject="Task 2", description="second")], runtime=runtime2)
     task_list = _extract_task_list(r2)
     task_id_2 = next(task.task_id for task in task_list if task.task_id != task_id_1)
 
     # Task 2 被 Task 1 阻塞
     runtime3 = make_runtime(task_list=task_list)
-    update_result = update_tool.func(task_id=task_id_2, add_blocked_by=[task_id_1], runtime=runtime3)
+    update_result = update_tool.func(tasks=[dict(task_id=task_id_2, add_blocked_by=[task_id_1])], runtime=runtime3)
     updated_list = _extract_task_list(update_result)
 
     task1 = next(t for t in updated_list if t.task_id == task_id_1)
@@ -269,10 +287,10 @@ def test_task_list_returns_all_tasks():
     list_tool = next(t for t in tools if t.name == "TaskList")
 
     runtime = make_runtime()
-    r1 = create_tool.func(subject="Task 1", description="desc 1", runtime=runtime)
+    r1 = create_tool.func(tasks=[dict(subject="Task 1", description="desc 1")], runtime=runtime)
     task_list = _extract_task_list(r1)
     runtime2 = make_runtime(task_list=task_list)
-    r2 = create_tool.func(subject="Task 2", description="desc 2", runtime=runtime2)
+    r2 = create_tool.func(tasks=[dict(subject="Task 2", description="desc 2")], runtime=runtime2)
     task_list = _extract_task_list(r2)
 
     runtime3 = make_runtime(task_list=task_list)
@@ -292,36 +310,36 @@ def test_task_list_shows_open_blockers_only():
     list_tool = next(t for t in tools if t.name == "TaskList")
 
     runtime = make_runtime()
-    r1 = create_tool.func(subject="Blocker", description="blocks task 2", runtime=runtime)
+    r1 = create_tool.func(tasks=[dict(subject="Blocker", description="blocks task 2")], runtime=runtime)
     task_list = _extract_task_list(r1)
     blocker_id = task_list[0].task_id
     runtime2 = make_runtime(task_list=task_list)
-    r2 = create_tool.func(subject="Blocked", description="blocked by task 1", runtime=runtime2)
+    r2 = create_tool.func(tasks=[dict(subject="Blocked", description="blocked by task 1")], runtime=runtime2)
     task_list = _extract_task_list(r2)
     blocked_id = next(task.task_id for task in task_list if task.task_id != blocker_id)
 
     # 设置依赖
     runtime3 = make_runtime(task_list=task_list)
-    ur = update_tool.func(task_id=blocked_id, add_blocked_by=[blocker_id], runtime=runtime3)
+    ur = update_tool.func(tasks=[dict(task_id=blocked_id, add_blocked_by=[blocker_id])], runtime=runtime3)
     task_list = _extract_task_list(ur)
 
     # 完成阻塞任务前
     runtime4 = make_runtime(task_list=task_list)
     list_result = list_tool.func(runtime=runtime4)
     content = json.loads(_extract_content(list_result))
-    task2_info = next(t for t in content["tasks"] if t["id"] == blocked_id)
+    task2_info = next(t for t in content["tasks"] if t["task_id"] == blocked_id)
     assert task2_info["blockedBy"] == [blocker_id]
 
     # 完成阻塞任务
     runtime5 = make_runtime(task_list=task_list)
-    ur2 = update_tool.func(task_id=blocker_id, status="completed", runtime=runtime5)
+    ur2 = update_tool.func(tasks=[dict(task_id=blocker_id, status="completed")], runtime=runtime5)
     task_list = _extract_task_list(ur2)
 
     # 完成阻塞任务后
     runtime6 = make_runtime(task_list=task_list)
     list_result2 = list_tool.func(runtime=runtime6)
     content2 = json.loads(_extract_content(list_result2))
-    task2_info2 = next(t for t in content2["tasks"] if t["id"] == blocked_id)
+    task2_info2 = next(t for t in content2["tasks"] if t["task_id"] == blocked_id)
     assert task2_info2["blockedBy"] is None
 
 
@@ -336,9 +354,11 @@ def test_parallel_creates_get_distinct_ids_and_merge():
     tools = get_task_tools()
     create_tool = next(tool for tool in tools if tool.name == "TaskCreate")
     shared = make_runtime().state
-    first = create_tool.func(subject="A", description="a", runtime=MockToolRuntime(state=shared, tool_call_id="call_a"))
+    first = create_tool.func(
+        tasks=[dict(subject="A", description="a")], runtime=MockToolRuntime(state=shared, tool_call_id="call_a")
+    )
     second = create_tool.func(
-        subject="B", description="b", runtime=MockToolRuntime(state=shared, tool_call_id="call_b")
+        tasks=[dict(subject="B", description="b")], runtime=MockToolRuntime(state=shared, tool_call_id="call_b")
     )
     merged = merge_task_list(_extract_task_list(first), _extract_task_list(second))
     assert {task.subject for task in merged} == {"A", "B"}
@@ -354,3 +374,12 @@ def test_merge_task_list_keeps_newer_parallel_updates():
     merged = merge_task_list(merged, [task_a, updated_b])
     assert next(task for task in merged if task.task_id == "1").status == TeamTaskStatus.COMPLETED
     assert next(task for task in merged if task.task_id == "2").owner == "alice"
+
+
+@pytest.mark.parametrize(
+    "tasks", [[], [{"subject": "ok", "description": "valid"}, {"subject": "  ", "description": "bad"}]]
+)
+def test_task_create_rejects_invalid_batch(tasks):
+    create = next(tool for tool in get_task_tools() if tool.name == "TaskCreate")
+    with pytest.raises(ValidationError):
+        create.tool_call_schema.model_validate({"tasks": tasks})

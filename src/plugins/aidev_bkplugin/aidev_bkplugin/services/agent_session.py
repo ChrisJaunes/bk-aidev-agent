@@ -212,6 +212,16 @@ class SessionManager:
         )
         return result.get("data") or {}
 
+    def update_goal_info(self, session_code: str, goal_info: dict | None) -> None:
+        """Only patch the platform-owned goal. Explicit null removes it."""
+        result = self._client().api.update_chat_session(
+            path_params={"session_code": session_code},
+            json={"session_property": {"goal_info": goal_info}},
+            headers=self._user_headers(),
+        )
+        if result.get("result") is False:
+            raise ValueError("BKAI rejected the goal update")
+
     def update_session_name(self, session_code: str, session_name: str) -> None:
         """Rename an existing session as its caller, without invoking AI rename."""
         result = self._client().api.update_chat_session(

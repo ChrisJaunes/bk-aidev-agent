@@ -175,7 +175,8 @@ class PluginViewSet(ViewSetMixin, APIView):
         if isinstance(response, Response):
             trace_id = get_response_trace_id(request)
             if is_success(response.status_code):
-                response.status_code = status.HTTP_200_OK
+                if response.status_code != status.HTTP_202_ACCEPTED:
+                    response.status_code = status.HTTP_200_OK
                 response.data = {
                     "result": True,
                     "data": response.data,

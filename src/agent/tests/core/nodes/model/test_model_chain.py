@@ -25,7 +25,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableBinding, RunnableConfig, RunnableLambda, RunnableSequence
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_openai import ChatOpenAI
-from openai import RateLimitError
+from openai import APIError, RateLimitError
 from pydantic import PrivateAttr
 
 from aidev_agent.core.nodes.model.model_chain import (
@@ -62,6 +62,8 @@ def _make_response_queue_llm(responses):
 
     def invoke_fn(input, config=None, **kwargs):
         invoke_counter[0] += 1
+        if queue and isinstance(queue[0], Exception):
+            raise queue.pop(0)
         return queue.pop(0) if queue else AIMessage(content="")
 
     llm = RunnableLambda(invoke_fn)
@@ -103,6 +105,35 @@ class TestModelChain:
         result = await chain.ainvoke(ctx) if asynchronous else chain.invoke(ctx)
         assert result.response.content == "selected"
         assert original._invoke_count[0] == 0
+
+    @pytest.mark.parametrize("asynchronous", [False, True])
+    @pytest.mark.parametrize("persistent", [False, True])
+    async def test_internal_error_retries_model_only_once(self, mock_context_assembly, asynchronous, persistent):
+        failure = APIError(
+            "An internal error occurred. Retry once; if it persists, contact support",
+            httpx.Request("POST", "https://example.com"),
+            body=None,
+        )
+        llm = _make_response_queue_llm([failure, failure if persistent else AIMessage(content="ok")])
+        chain = _build_model_chain(
+            llm=llm,
+            context_assembly=mock_context_assembly,
+            max_retries=4,
+            quality_gate=QualityGate(enable_judge_response=False),
+            use_structured_response=False,
+            enable_parallel_tool_calls=False,
+            use_tool_call_promotion=False,
+        )
+        ctx = ProcessorContext(
+            state={"messages": []}, config={}, llm=llm, model_chain_state=ModelChainState(max_retries=4)
+        )
+        if persistent:
+            with pytest.raises(APIError):
+                await chain.ainvoke(ctx) if asynchronous else chain.invoke(ctx)
+        else:
+            result = await chain.ainvoke(ctx) if asynchronous else chain.invoke(ctx)
+            assert result.response.content == "ok"
+        assert llm._invoke_count[0] == 2
 
     @pytest.fixture
     def mock_context_assembly(self):

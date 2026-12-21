@@ -15,18 +15,32 @@ from aidev_agent.services.sandbox_pv_files import (
     validate_session_upload_stats,
 )
 from bkapi_client_core.exceptions import HTTPResponseError
-from blueapps.core.exceptions import ClientBlueException, ResourceNotFound, ServerBlueException
+from blueapps.core.exceptions import (
+    ClientBlueException,
+    ResourceNotFound,
+    ServerBlueException,
+)
 from django.conf import settings
 from django.http import HttpResponse
 from rest_framework.decorators import action
 from rest_framework.parsers import FileUploadParser, MultiPartParser
 from rest_framework.views import Response
 
-from aidev_bkplugin.constants import AGUI_PROTOCOL_VERSION, DEFAULT_SESSION_PAGE, DEFAULT_SESSION_PAGE_SIZE
+from aidev_bkplugin.constants import (
+    AGUI_PROTOCOL_VERSION,
+    DEFAULT_SESSION_PAGE,
+    DEFAULT_SESSION_PAGE_SIZE,
+)
+from aidev_bkplugin.services import goals
 from aidev_bkplugin.services.agent_session import SessionManager
 from aidev_bkplugin.services.session_images import sign_history_markdown_images
 from aidev_bkplugin.utils import is_local_dev
-from aidev_bkplugin.views.base import PluginResourceManager, PluginViewSet, logger, resolve_tenant_id
+from aidev_bkplugin.views.base import (
+    PluginResourceManager,
+    PluginViewSet,
+    logger,
+    resolve_tenant_id,
+)
 
 
 def _parse_positive_int(value, default):
@@ -91,6 +105,9 @@ class ChatSessionViewSet(PluginViewSet):
 
     def retrieve(self, request, pk, **kwargs):
         result = self.client.api.retrieve_chat_session(path_params={"session_code": pk})
+        if goals.enabled() and (command := request.query_params.get("command_id")):
+            key = goals.scope(self.get_resource_manager(), self.get_username(), pk)
+            result["data"]["goal_command"] = goals.command_receipt(key, command)
         return Response(data=result["data"])
 
     @action(["POST"], url_path="ai_rename", detail=True)
@@ -297,7 +314,9 @@ class ChatSessionViewSet(PluginViewSet):
         max_bytes = _parse_positive_int(request.query_params.get("max_bytes"), 65536)
         try:
             content, truncated = self._make_pv_file_service(request).preview_file(
-                session_code=pk, path=request.query_params.get("path"), max_bytes=max_bytes
+                session_code=pk,
+                path=request.query_params.get("path"),
+                max_bytes=max_bytes,
             )
         except SandboxFileError as exc:
             self._raise_pv_exc(exc)
@@ -311,7 +330,9 @@ class ChatSessionViewSet(PluginViewSet):
         expires_in = _parse_positive_int(request.query_params.get("expires_in"), 600)
         try:
             data = self._make_pv_file_service(request).get_download_url(
-                session_code=pk, path=request.query_params.get("path"), expires_in=expires_in
+                session_code=pk,
+                path=request.query_params.get("path"),
+                expires_in=expires_in,
             )
         except SandboxFileError as exc:
             self._raise_pv_exc(exc)
@@ -369,13 +390,32 @@ class ChatSessionContentViewSet(PluginViewSet):
         payload = _copy_session_content_payload(request.data)
         if isinstance(payload, dict) and any(iter_user_images_missing_url(payload)):
             fill_user_image_urls(ChatSessionViewSet._make_pv_file_service(self, request), payload)
+        if goals.enabled() and payload.get("role") == "user":
+            from uuid import uuid4
+
+            prop = payload["property"] = dict(payload.get("property") or {})
+            if "goal_mode" in prop and type(prop["goal_mode"]) is not bool:
+                return Response({"message": "property.goal_mode must be boolean"}, status=400)
+            prop.setdefault("turn_id", uuid4().hex)
+            mid = goals.logical(payload) or uuid4().hex
+            payload["message_id"] = mid
+            prop["builtin_property"] = {
+                **(prop.get("builtin_property") or {}),
+                "message_id": mid,
+            }
         result = self.client.api.create_chat_session_content(json=payload, headers={"X-BKAIDEV-USER": username})
+        if goals.enabled() and payload.get("role") == "user" and isinstance(result.get("data"), dict):
+            result["data"].setdefault("message_id", mid)
+            result["data"].setdefault("property", prop)
         return Response(data=result["data"])
 
     @action(["GET"], url_path="content", detail=False)
     def content(self, request, **kwargs):
         result = self.client.api.get_chat_session_contents(params=request.query_params)
         data = result["data"]
+        if goals.enabled() and (code := request.query_params.get("session_code")):
+            key = goals.scope(self.get_resource_manager(), self.get_username(), code)
+            goals.restore_markers(data, goals.markers(key))
         sign_history_markdown_images(
             data,
             request.query_params.get("session_code") or "",
@@ -401,12 +441,46 @@ class ChatSessionContentViewSet(PluginViewSet):
     @action(["POST"], url_path="stop", detail=False)
     def stop(self, request):
         message_handler = message_handler_factory.get()
-        data = SessionManager(
-            username=request.user.username,
-            resource_manager=self.get_resource_manager(),
-        ).stop_chat_content(
+        manager = SessionManager(username=request.user.username, resource_manager=self.get_resource_manager())
+        if request.data.get("action") in ("pause_goal", "cancel_goal"):
+            code = request.data.get("session_code")
+            if not goals.enabled() or not code or not (session := manager.retrieve_session(code)):
+                return Response({"code": "GOAL_UNAVAILABLE"}, status=409)
+            key = goals.scope(self.get_resource_manager(), request.user.username, code)
+            try:
+                receipt = goals.stop(
+                    key,
+                    request.data,
+                    lambda: manager.stop_chat_content(
+                        {"session_code": code, "run_id": request.data["run_id"]},
+                        run_id=request.data["run_id"],
+                        message_handler=message_handler,
+                    ),
+                    manager=manager,
+                    session=session,
+                )
+                return Response(
+                    {"session_code": code, **receipt},
+                    status=202 if receipt["status"] == "accepted" else 200,
+                )
+            except goals.Conflict as exc:
+                return exc.response()
+        run_id = request.data.get("run_id") or None
+        if goals.enabled() and (code := request.data.get("session_code")):
+            if not manager.retrieve_session(code):
+                return Response({"code": "GOAL_SESSION_MISSING"}, status=409)
+            try:
+                run_id = (
+                    goals.hard_stop(
+                        goals.scope(self.get_resource_manager(), request.user.username, code), run_id, manager, code
+                    )
+                    or run_id
+                )
+            except goals.Conflict as exc:
+                return exc.response()
+        data = manager.stop_chat_content(
             request.data,
-            run_id=request.data.get("run_id") or None,
+            run_id=run_id,
             message_handler=message_handler,
         )
         return Response(data=data)

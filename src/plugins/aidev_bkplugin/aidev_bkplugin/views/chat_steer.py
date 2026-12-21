@@ -6,11 +6,13 @@ from aidev_agent.services.messages_handler.factory import message_handler_factor
 from rest_framework import serializers
 from rest_framework.views import Response
 
+from aidev_bkplugin.services import goals
 from aidev_bkplugin.services.llm import LLMService
 from aidev_bkplugin.views.base import PluginViewSet, logger
 
 
 class SteerExecutionSerializer(serializers.Serializer):
+    goal_mode = serializers.ChoiceField(choices=["enable", "keep", "cancel"], required=False)
     stream = serializers.BooleanField(default=True)
     stream_mode = serializers.ChoiceField(choices=["steer", "start"], default="steer")
     persist_input = serializers.BooleanField(default=True)
@@ -22,12 +24,15 @@ class SteerExecutionSerializer(serializers.Serializer):
 
 
 class ChatSteerSerializer(serializers.Serializer):
+    goal_id = serializers.CharField(max_length=128, required=False)
     session_code = serializers.CharField(max_length=255)
     message_id = serializers.CharField(max_length=128)
     input = serializers.CharField(max_length=MAX_CONTENT, trim_whitespace=False)
     model = serializers.CharField(required=False, allow_blank=True, max_length=255)
     reasoning_effort = serializers.ChoiceField(
-        choices=[effort.value for effort in ReasoningEffort], required=False, allow_null=True
+        choices=[effort.value for effort in ReasoningEffort],
+        required=False,
+        allow_null=True,
     )
     execute_kwargs = SteerExecutionSerializer(required=False, default=dict)
 
@@ -45,31 +50,67 @@ class ChatSteerViewSet(PluginViewSet):
         session_code = data["session_code"]
         # Use request-scoped credentials before accessing any shared control channel.
         self.client.api.retrieve_chat_session(
-            path_params={"session_code": session_code}, headers={"X-BKAIDEV-USER": self.get_username()}
+            path_params={"session_code": session_code},
+            headers={"X-BKAIDEV-USER": self.get_username()},
         )
         configuration = {}
         if data.get("model"):
             model = LLMService.get_llm(
-                username=self.get_username(), llm_code=data["model"], resource_manager=self.get_resource_manager()
+                username=self.get_username(),
+                llm_code=data["model"],
+                resource_manager=self.get_resource_manager(),
             )
             if model is None:
                 raise serializers.ValidationError({"model": "模型不在当前空间可用模型列表内"})
             configuration.update(
-                model=data["model"], support_vision=bool((model.get("property") or {}).get("support_vision", False))
+                model=data["model"],
+                support_vision=bool((model.get("property") or {}).get("support_vision", False)),
             )
         if "reasoning_effort" in data:
             configuration["reasoning_effort"] = data["reasoning_effort"]
         publish = getattr(message_handler_factory.get(), "publish_current_control", None)
         if not callable(publish):
-            return Response({"code": "STEER_UNSUPPORTED", "message": "当前运行不支持引导"}, status=409)
+            return Response(
+                {"code": "STEER_UNSUPPORTED", "message": "当前运行不支持引导"},
+                status=409,
+            )
         try:
             kwargs = {"configuration": configuration} if configuration else {}
-            status = publish(session_code, data["message_id"], data["input"], **kwargs)
+
+            def send():
+                return publish(session_code, data["message_id"], data["input"], **kwargs)
+
+            if goals.enabled():
+                status = goals.publish(
+                    goals.scope(self.get_resource_manager(), self.get_username(), session_code),
+                    data,
+                    send,
+                )
+            elif data["execute_kwargs"].get("goal_mode") in ("enable", "cancel"):
+                raise goals.Conflict("GOAL_UNAVAILABLE")
+            else:
+                status = send()
+        except goals.Conflict as exc:
+            return exc.response()
         except ControlInputError:
-            return Response({"code": "STEER_RUN_ENDED", "message": "当前运行无法接收引导消息"}, status=409)
+            return Response(
+                {"code": "STEER_RUN_ENDED", "message": "当前运行无法接收引导消息"},
+                status=409,
+            )
         except Exception:
             logger.exception("Failed to publish steer input")
             return Response(
-                {"code": "STEER_UNCONFIRMED", "message": "未能确认引导消息，请使用相同消息 ID 重试"}, status=503
+                {
+                    "code": "STEER_UNCONFIRMED",
+                    "message": "未能确认引导消息，请使用相同消息 ID 重试",
+                },
+                status=503,
             )
-        return Response({"session_code": session_code, "message_id": data["message_id"], "status": status}, status=202)
+        return Response(
+            {
+                "session_code": session_code,
+                "message_id": data["message_id"],
+                "status": status,
+            },
+            status=202,
+        )

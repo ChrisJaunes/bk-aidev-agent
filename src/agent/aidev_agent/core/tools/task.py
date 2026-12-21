@@ -10,13 +10,14 @@ from __future__ import annotations
 import enum
 import json
 import time
-from typing import Any, Dict, List, Optional
+from hashlib import blake2s
+from typing import Annotated, Any, Dict, List, Optional
 
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, tool
 from langgraph.prebuilt import ToolRuntime
 from langgraph.types import Command
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 
 class TeamTaskStatus(str, enum.Enum):
@@ -26,6 +27,7 @@ class TeamTaskStatus(str, enum.Enum):
     IN_PROGRESS = "in_progress"
     COMPLETED = "completed"
     FAILED = "failed"
+    SKIPPED = "skipped"
     DELETED = "deleted"
 
 
@@ -45,7 +47,7 @@ class TeamTaskRecord(BaseModel):
     updated_at_ms: Optional[int] = Field(default=None)
 
     def mark_updated(self) -> None:
-        self.updated_at_ms = int(time.time() * 1000)
+        self.updated_at_ms = max(int(time.time() * 1000), _task_revision(self) + 1)
 
 
 def _coerce_metadata(metadata: Optional[Dict[str, Any] | str]) -> Optional[Dict[str, Any]]:
@@ -65,28 +67,12 @@ def _get_task_list(state: dict | None) -> List[TeamTaskRecord]:
     """从状态中获取任务列表，不存在则返回空列表。"""
     if state is None:
         return []
-    return list(state.get("task_list") or [])
+    return [task.model_copy(deep=True) for task in state.get("task_list") or []]
 
 
 def _task_revision(task: TeamTaskRecord) -> int:
     """同一 task_id 冲突时，更新时间优先于创建时间。"""
     return task.updated_at_ms or task.created_at_ms or 0
-
-
-def _allocate_task_id(tasks: List[TeamTaskRecord], tool_call_id: str) -> str:
-    """分配任务 ID。序号按已有任务递增，并带上本次 tool_call_id。
-
-    并行工具读到的是同一步之前的同一份列表，只靠序号会都得到同一个 ID。
-    """
-    stems = []
-    for task in tasks:
-        head = task.task_id.split("~", 1)[0]
-        if head.isdigit():
-            stems.append(int(head))
-    base = max(stems, default=0) + 1
-    if not tool_call_id:
-        return str(base)
-    return f"{base}~{tool_call_id}"
 
 
 def merge_task_list(
@@ -126,45 +112,51 @@ def _make_readonly_command(content: str, tool_call_id: str) -> Command:
     )
 
 
+_TaskText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class TaskCreateItem(BaseModel):
+    """一个待创建的任务。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    subject: _TaskText = Field(description="简要任务标题")
+    description: _TaskText = Field(description="详细任务描述，包含上下文和验收标准")
+    active_form: Optional[str] = Field(default=None, description="进行时描述，如正在运行测试")
+    owner: Optional[str] = Field(default=None, description="任务负责人（智能体名称）")
+    metadata: Optional[Dict[str, Any] | str] = Field(default=None, description="自定义元数据")
+
+
 @tool
 def TaskCreate(
-    subject: str,
-    description: str,
-    active_form: Optional[str] = None,
-    owner: Optional[str] = None,
-    metadata: Optional[Dict[str, Any] | str] = None,
+    tasks: Annotated[List[TaskCreateItem], Field(min_length=1)],
     runtime: ToolRuntime = None,
 ) -> Command:
-    """在任务列表中创建一个新任务。返回新任务的 task_id。
+    """一次创建一个或多个任务。将已确定的步骤合并到一次调用中，单个任务也使用数组。
+    返回 JSON 的 tasks 数组仅包含本次新建任务，与输入顺序一致。
+    调用 TaskGet、TaskUpdate 或设置依赖时原样复制 task_id，不要添加 # 或使用工具调用 ID。
 
     Args:
-        subject: 简要任务标题（祈使形式，如"修复认证漏洞"）
-        description: 详细任务描述，包含上下文和验收标准
-        active_form: 在加载动画中显示的进行时形式（如"正在修复认证漏洞"）
-        owner: 任务负责人（智能体名称）
-        metadata: 附加到任务的自定义元数据
+        tasks: 非空任务数组，每项必填 subject 和 description，可选 active_form、owner 和 metadata。
     """
-    state = runtime.state if runtime else None
     tool_call_id = runtime.tool_call_id if runtime else ""
-
-    metadata = _coerce_metadata(metadata)
-
-    tasks = _get_task_list(state)
-    next_id = _allocate_task_id(tasks, tool_call_id)
-
-    task = TeamTaskRecord(
-        task_id=next_id,
-        subject=subject,
-        description=description,
-        active_form=active_form,
-        owner=owner,
-        metadata=metadata,
-        status=TeamTaskStatus.PENDING,
-        created_at_ms=int(time.time() * 1000),
-    )
-    tasks.append(task)
-    content = f"Task #{next_id} created successfully: {subject}"
-    return _make_update_command(task_list=tasks, content=content, tool_call_id=tool_call_id)
+    records = _get_task_list(runtime.state if runtime else None)
+    created = []
+    # 并行调用可读到相同的初始列表。用调用 ID 区分批次，位置区分同批条目，重放同一输入时 ID 稳定。
+    for position, item in enumerate(tasks, start=len(records)):
+        spec = TaskCreateItem.model_validate(item)
+        token = blake2s(f"{tool_call_id}:{position}".encode(), digest_size=6).hexdigest()
+        record = TeamTaskRecord(
+            task_id=f"task_{token}",
+            subject=spec.subject,
+            description=spec.description,
+            active_form=spec.active_form,
+            owner=spec.owner,
+            metadata=_coerce_metadata(spec.metadata),
+        )
+        records.append(record)
+        created.append({"task_id": record.task_id, "subject": record.subject, "status": record.status.value})
+    return _make_update_command(records, json.dumps({"tasks": created}, ensure_ascii=False), tool_call_id)
 
 
 @tool
@@ -175,7 +167,7 @@ def TaskGet(
     """根据 task_id 检索单个任务的完整详情，包括描述、依赖关系和元数据。
 
     Args:
-        task_id: 要检索的任务 ID
+        task_id: 原样使用 TaskCreate 或 TaskList 返回的 task_id
     """
     state = runtime.state if runtime else None
     tool_call_id = runtime.tool_call_id if runtime else ""
@@ -188,7 +180,11 @@ def TaskGet(
             if task.blocked_by:
                 for bid in task.blocked_by:
                     blocker = next((t for t in tasks if t.task_id == bid), None)
-                    if blocker and blocker.status not in (TeamTaskStatus.COMPLETED, TeamTaskStatus.DELETED):
+                    if blocker and blocker.status not in (
+                        TeamTaskStatus.COMPLETED,
+                        TeamTaskStatus.SKIPPED,
+                        TeamTaskStatus.DELETED,
+                    ):
                         open_blocked_by.append(bid)
 
             result = {
@@ -209,71 +205,52 @@ def TaskGet(
     return _make_readonly_command(content=json.dumps({"error": f"Task {task_id} not found"}), tool_call_id=tool_call_id)
 
 
-@tool
-def TaskUpdate(
-    task_id: str,
-    status: Optional[str] = None,
-    subject: Optional[str] = None,
-    description: Optional[str] = None,
-    active_form: Optional[str] = None,
-    owner: Optional[str] = None,
-    metadata: Optional[Dict[str, Any] | str] = None,
-    add_blocked_by: Optional[List[str]] = None,
-    add_blocks: Optional[List[str]] = None,
-    runtime: ToolRuntime = None,
-) -> Command:
-    """更新任务的状态、负责人、依赖关系或其他字段。使用 status='deleted' 可删除任务。
+class TaskUpdateItem(BaseModel):
+    """同一任务的多项变更须合并为一项。"""
 
-    Args:
-        task_id: 要更新的任务 ID
-        status: 新状态：'pending'、'in_progress'、'completed' 或 'deleted'
-        subject: 新的任务标题
-        description: 新的任务描述
-        active_form: 在加载动画中显示的进行时形式
-        owner: 新的负责人
-        metadata: 要合并到任务中的元数据键值对，设为 null 可删除该键
-        add_blocked_by: 阻塞此任务的任务 ID 列表
-        add_blocks: 此任务阻塞的任务 ID 列表
-    """
-    state = runtime.state if runtime else None
-    tool_call_id = runtime.tool_call_id if runtime else ""
+    model_config = ConfigDict(extra="forbid")
 
-    metadata = _coerce_metadata(metadata)
+    task_id: _TaskText = Field(description="原样复制 TaskCreate 或 TaskList 返回的 task_id")
+    status: Optional[TeamTaskStatus] = Field(default=None, description="新状态。跳过时须在 description 中说明原因")
+    subject: Optional[str] = Field(default=None, description="新的任务标题")
+    description: Optional[str] = Field(default=None, description="新的任务描述或跳过原因")
+    active_form: Optional[str] = Field(default=None, description="进行时描述")
+    owner: Optional[str] = Field(default=None, description="新的任务负责人")
+    metadata: Optional[Dict[str, Any] | str] = Field(default=None, description="合并元数据，值为 null 的键会删除")
+    add_blocked_by: Optional[List[str]] = Field(default=None, description="阻塞此任务的任务 ID 列表")
+    add_blocks: Optional[List[str]] = Field(default=None, description="此任务阻塞的任务 ID 列表")
 
-    tasks = _get_task_list(state)
-    task = None
-    for t in tasks:
-        if t.task_id == task_id:
-            task = t
-            break
 
-    if task is None:
-        return _make_readonly_command(
-            content=json.dumps({"error": f"Task {task_id} not found"}), tool_call_id=tool_call_id
-        )
+def _link_tasks(blocker: TeamTaskRecord, blocked: TeamTaskRecord) -> None:
+    """同时写入依赖双方，确保 reducer 能识别另一端的变更。"""
+    if blocked.task_id not in (blocker.blocks or []):
+        blocker.blocks = [*(blocker.blocks or []), blocked.task_id]
+        blocker.mark_updated()
+    if blocker.task_id not in (blocked.blocked_by or []):
+        blocked.blocked_by = [*(blocked.blocked_by or []), blocker.task_id]
+        blocked.mark_updated()
 
-    # 更新状态
-    if status is not None:
-        try:
-            task.status = TeamTaskStatus(status)
-        except ValueError:
-            valid_statuses = ", ".join([s.value for s in TeamTaskStatus])
-            return _make_readonly_command(
-                content=json.dumps({"error": f"Invalid status: {status}. Must be one of: {valid_statuses}"}),
-                tool_call_id=tool_call_id,
-            )
 
-    # 更新其他字段
-    if subject is not None:
-        task.subject = subject
+def _apply_task_update(item: TaskUpdateItem, records: Dict[str, TeamTaskRecord]) -> None:
+    task = records[item.task_id]
+    description = item.description
+    if item.status == TeamTaskStatus.SKIPPED:
+        if not description or not description.strip():
+            raise ValueError("跳过时必须说明原因")
+        description = f"{task.description or task.subject}（跳过原因：{description}）"
+
+    if item.status is not None:
+        task.status = item.status
+    if item.subject is not None:
+        task.subject = item.subject
     if description is not None:
         task.description = description
-    if active_form is not None:
-        task.active_form = active_form
-    if owner is not None:
-        task.owner = owner
+    if item.active_form is not None:
+        task.active_form = item.active_form
+    if item.owner is not None:
+        task.owner = item.owner
 
-    # 合并元数据
+    metadata = _coerce_metadata(item.metadata)
     if metadata is not None:
         if task.metadata is None:
             task.metadata = {}
@@ -283,48 +260,55 @@ def TaskUpdate(
             else:
                 task.metadata[key] = value
 
-    # 添加 blocked_by 依赖
-    if add_blocked_by:
-        if task.blocked_by is None:
-            task.blocked_by = []
-        for bid in add_blocked_by:
-            if bid not in task.blocked_by:
-                task.blocked_by.append(bid)
-            # 同时更新反向关系
-            for other in tasks:
-                if other.task_id == bid:
-                    if other.blocks is None:
-                        other.blocks = []
-                    if task_id not in other.blocks:
-                        other.blocks.append(task_id)
-                        other.mark_updated()
-
-    # 添加 blocks 依赖
-    if add_blocks:
-        if task.blocks is None:
-            task.blocks = []
-        for bid in add_blocks:
-            if bid not in task.blocks:
-                task.blocks.append(bid)
-            # 同时更新反向关系
-            for other in tasks:
-                if other.task_id == bid:
-                    if other.blocked_by is None:
-                        other.blocked_by = []
-                    if task_id not in other.blocked_by:
-                        other.blocked_by.append(task_id)
-                        other.mark_updated()
-
+    for blocker_id in item.add_blocked_by or []:
+        _link_tasks(records[blocker_id], task)
+    for blocked_id in item.add_blocks or []:
+        _link_tasks(task, records[blocked_id])
     task.mark_updated()
-    content = f"Updated task #{task_id} status"
-    return _make_update_command(task_list=tasks, content=content, tool_call_id=tool_call_id)
+
+
+@tool
+def TaskUpdate(
+    tasks: Annotated[List[TaskUpdateItem], Field(min_length=1)],
+    runtime: ToolRuntime = None,
+) -> Command:
+    """一次更新一个或多个任务。单个任务也使用数组，每个 task_id 只出现一次。
+    可同时将上一步设为 completed、下一步设为 in_progress。使用 deleted 删除任务。
+    整批成功后按输入顺序返回 tasks，每项包含 task_id 和更新后的 status。任一项无效则整批不写入。
+
+    Args:
+        tasks: 非空更新数组，每项包含 task_id 及要修改的字段，未提供的字段保持不变。
+    """
+    tool_call_id = runtime.tool_call_id if runtime else ""
+    # 所有改动只作用于副本，整批成功后才通过一个 Command 提交。
+    records = _get_task_list(runtime.state if runtime else None)
+    by_id = {task.task_id: task for task in records}
+    updated = {}
+    for raw in tasks:
+        item = TaskUpdateItem.model_validate(raw)
+        try:
+            if item.task_id in updated:
+                raise ValueError("Duplicate task_id")
+            if not item.model_dump(exclude_none=True, exclude={"task_id"}):
+                raise ValueError("No fields to update")
+            for key in (item.task_id, *(item.add_blocks or []), *(item.add_blocked_by or [])):
+                if key not in by_id:
+                    raise ValueError(f"Task {key} not found")
+            _apply_task_update(item, by_id)
+        except ValueError as exc:
+            error = {"task_id": item.task_id, "error": str(exc)}
+            return _make_readonly_command(json.dumps(error, ensure_ascii=False), tool_call_id)
+        updated[item.task_id] = {"task_id": item.task_id, "status": by_id[item.task_id].status.value}
+
+    content = json.dumps({"tasks": list(updated.values())}, ensure_ascii=False)
+    return _make_update_command(records, content, tool_call_id)
 
 
 @tool
 def TaskList(
     runtime: ToolRuntime = None,
 ) -> Command:
-    """列出任务列表中所有任务的摘要信息（id、subject、status、owner、blockedBy）。"""
+    """列出任务列表中所有任务的摘要信息（task_id、subject、status、owner、blockedBy）。"""
     state = runtime.state if runtime else None
     tool_call_id = runtime.tool_call_id if runtime else ""
 
@@ -345,7 +329,7 @@ def TaskList(
 
         result.append(
             {
-                "id": task.task_id,
+                "task_id": task.task_id,
                 "subject": task.subject,
                 "status": task.status.value,
                 "owner": task.owner,

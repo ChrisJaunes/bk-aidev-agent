@@ -505,3 +505,21 @@ def test_chat_steer_rejects_unauthorized_model_before_publishing(monkeypatch):
     with pytest.raises(ValidationError):
         _view(steer_mod.ChatSteerViewSet, MagicMock()).create(_request(data=data))
     handler.publish_current_control.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "properties", [{}, {"goal_info": None}, {"goal_info": {"goal_id": "platform", "future_key": True}}]
+)
+@pytest.mark.parametrize("command", [None, "receipt"])
+def test_retrieve_preserves_platform_properties(monkeypatch, properties, command):
+    monkeypatch.setenv("BKAI_GOAL_PROTOCOL_ENABLED", "1")
+    api = MagicMock()
+    api.retrieve_chat_session.return_value = {"data": {"session_property": properties.copy()}}
+    view = _view(session_mod.ChatSessionViewSet, api)
+    view.get_resource_manager = lambda: SimpleNamespace(tenant_id="t", app_code="a")
+    receipt = MagicMock(return_value={"status": "applied"})
+    monkeypatch.setattr(session_mod.goals, "command_receipt", receipt)
+    data = view.retrieve(_request({"command_id": command}), "s").data
+    assert data["session_property"] == properties
+    assert receipt.called == bool(command)
+    assert ("goal_command" in data) == bool(command)

@@ -91,6 +91,7 @@ export interface IAgentCommandComponentApi {
 }
 
 export interface IAgentInfo {
+  goalProtocol?: number;
   agentName?: string;
   /** Agent 类型：single 为普通智能体，claw 为 Claw 智能体，flow 为流程智能体 */
   agentType?: 'claw' | 'flow' | 'single' | string;
@@ -118,6 +119,7 @@ export interface IAgentInfo {
 }
 
 export interface IAgentInfoApi {
+  capabilities?: { goal_protocol?: number };
   agent_name: string;
   /** Agent 类型：single 为普通智能体，claw 为 Claw 智能体，flow 为流程智能体 */
   agent_type?: 'claw' | 'flow' | 'single' | string;

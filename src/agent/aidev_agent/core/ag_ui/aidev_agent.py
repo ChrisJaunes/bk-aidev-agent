@@ -24,6 +24,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
 from langgraph.graph.state import CompiledStateGraph
 
+from aidev_agent.core.goals import snapshot
 from aidev_agent.exceptions import extract_model_error_message
 from aidev_agent.packages.interrupt_manager import (
     ASK_USER_QUESTION_TOOL_NAME,
@@ -194,6 +195,13 @@ class AidevAGUIAgent(LangGraphAGUIAgent):
                     continue
 
                 event_type = getattr(event, "type", "")
+                goals = getattr(self, "goals", None)
+                if goals and event_type in (EventType.RUN_FINISHED, EventType.RUN_ERROR):
+                    outcome = getattr(event, "outcome", None) or {}
+                    for frame in await asyncio.to_thread(
+                        goals.end, event_type == EventType.RUN_ERROR, outcome.get("type") == "interrupt"
+                    ):
+                        yield event_encoder.encode(snapshot(frame))
                 # 特殊处理：不输出 SDK 内部 message snapshot（首帧已在上方手动 yield 过完整快照）；
                 # 仅 _emit_run_end_extras 产出的尾帧 RunEndMessageSnapshotEvent 需透传到 RUN_FINISHED 之前。
                 if event_type == EventType.MESSAGES_SNAPSHOT and not isinstance(event, RunEndMessageSnapshotEvent):
@@ -220,6 +228,10 @@ class AidevAGUIAgent(LangGraphAGUIAgent):
                         if isinstance(_outcome, dict):
                             self._trim_run_finished_interrupts_for_sse(_outcome)
                     yield event_encoder.encode(event)
+
+                if goals and event_type == EventType.RUN_STARTED:
+                    for frame in await asyncio.to_thread(goals.start):
+                        yield event_encoder.encode(snapshot(frame))
 
                 # MCP 工具拉取失败消息需要紧跟在 RUN_STARTED 后返回
                 if not temp_message_emitted and event_type == EventType.RUN_STARTED and self._mcp_fetch_failures:
@@ -536,6 +548,9 @@ class AidevAGUIAgent(LangGraphAGUIAgent):
         OnToolNodeFinish/OnToolNodeImmediate 随后（→ ToolCallResultEvent），其余委托 super()。
         """
         name = event.get("name", "")
+        if name == "goal_snapshot" and getattr(self, "goals", None):
+            yield snapshot(event["data"])
+            return
         if name == CustomMessageType.KNOWLEDGE_RAG_RESULT.value:
             # value 为纯 list 供 SSE 渲染（前端只认 list 格式），
             # raw_event 保留完整 dict 供 DB 侧提取 message_id + data
@@ -557,6 +572,8 @@ class AidevAGUIAgent(LangGraphAGUIAgent):
 
     def _dispatch_event(self, event: BaseEvent) -> str:
         """DB + SSE 纯分发（转换已在构造侧 _handle_single_event 覆写完成）。"""
+        if getattr(event, "activity_type", None) == "GOAL":
+            return event
         if isinstance(event, (RunFinishedEvent, RunErrorEvent)):
             stamp_round_end_event(event)
         if self._event_handler:

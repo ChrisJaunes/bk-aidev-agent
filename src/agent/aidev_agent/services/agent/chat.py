@@ -977,7 +977,12 @@ class ChatCompletionAgent(BaseModel):
 
         # 2. regenerate 检测 + checkpoint 时间旅行
         non_system_messages = [msg for msg in langchain_messages if not isinstance(msg, SystemMessage)]
-        if not resume_input and len(agent_state.values.get("messages", [])) > len(non_system_messages):
+        manual_goal = getattr(getattr(getattr(self, "_execute_kwargs", None), "_goals", None), "manual", False)
+        if (
+            not manual_goal
+            and not resume_input
+            and len(agent_state.values.get("messages", [])) > len(non_system_messages)
+        ):
             last_user_message = None
             for i in range(len(langchain_messages) - 1, -1, -1):
                 if isinstance(langchain_messages[i], HumanMessage):
@@ -1119,13 +1124,14 @@ class ChatCompletionAgent(BaseModel):
             SteeringController(GatewayRunModelProvider(self.chat_model, support_vision=self.support_vision))
             if execute_kwargs.enable_steering
             and execute_kwargs.stream
-            and not execute_kwargs.resume
+            and (not execute_kwargs.resume or execute_kwargs._goals)
             and not execute_kwargs.legacy_streaming
             else None
         )
         if controller is None:
             agent_e, cfg = self._get_agent(messages, execute_kwargs=execute_kwargs)
         else:
+            controller.goals = execute_kwargs._goals
             agent_e, cfg = self._get_agent(messages, execute_kwargs=execute_kwargs, steering_controller=controller)
         cfg.setdefault("configurable", {})
         cfg["configurable"]["thread_id"] = self.thread_id
@@ -1135,7 +1141,9 @@ class ChatCompletionAgent(BaseModel):
         # 清除 checkpoint 中的旧消息，避免与平台消息重复
         # 平台传入的 messages 已包含完整历史，无需拼接
         # resume 时不能清checkpoint，否则 model 节点会拿到空 messages → 拒答。
-        if not execute_kwargs.resume:
+        if execute_kwargs._goals and execute_kwargs._goals.manual:
+            messages = execute_kwargs._goals.restore(agent_e.get_state(cfg), messages)
+        elif not execute_kwargs.resume:
             self._sync_checkpoint_messages(agent_e, cfg)
 
         # platform_pv 统一在此构造，下传给 _stream_with_legacy / _stream / _invoke
@@ -1304,6 +1312,9 @@ class ChatCompletionAgent(BaseModel):
             normalize_doc_schema_payload(payload)
             _clear_tool_call_placeholder(payload)
             base.append(payload)
+        goals = getattr(getattr(self, "_execute_kwargs", None), "_goals", None)
+        if goals:
+            goals.restore_markers(base)
         base = arrange_reference_history(base)
         file_service = self._pv_file_service()
         if file_service is not None:
@@ -1452,7 +1463,7 @@ class ChatCompletionAgent(BaseModel):
         # 5. body 构造（合并后的 state 直接放进 body["state"]）
         body = {
             "thread_id": self.thread_id,
-            "run_id": messages[-1].id or uuid.uuid4().hex,
+            "run_id": execute_kwargs._goals.run_id if execute_kwargs._goals else messages[-1].id or uuid.uuid4().hex,
             "state": preprocessed["state"],
             "messages": agui_messages,
             "stream_input": preprocessed["stream_input"],  # 11.9: stream_input 通过 input 传递
@@ -1503,6 +1514,7 @@ class ChatCompletionAgent(BaseModel):
             interrupt_processor=self.interrupt_processor,
         )
 
+        agui_entry.goals = execute_kwargs._goals
         return self._stream_with_queue(
             agui_entry,
             agent_input,
@@ -1642,6 +1654,11 @@ class ChatCompletionAgent(BaseModel):
                     total_timeout=total_timeout,
                 )
             finally:
+                if goals := getattr(agui_entry, "goals", None):
+                    try:
+                        goals.end(error=True)
+                    except Exception:
+                        logger.exception("Failed to finalize goal producer")
                 # 纯生产者可能没有本地消费者触发 on_complete，这里只写热度，不关闭会话资源。
                 self._flush_tool_usage()
                 if runtime is not None:

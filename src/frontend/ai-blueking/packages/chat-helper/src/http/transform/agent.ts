@@ -67,6 +67,7 @@ export const transferAgentInfoApi2AgentInfo = (data: IAgentInfoApi): IAgentInfo 
         supportUpload: data.prompt_setting.support_upload,
       }
     : undefined,
+  goalProtocol: data?.capabilities?.goal_protocol,
   agentName: data?.agent_name,
   agentType: data?.agent_type,
   agentSdkVersion: data?.agent_sdk_version,

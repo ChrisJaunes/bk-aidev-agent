@@ -213,7 +213,7 @@ class TestCommand:
     @pytest.mark.parametrize("is_async", [False, True])
     async def test_task_state_matches_direct_call(self, is_async):
         _, _, _, app = make_env([TaskCreate], state_schema=TaskState)
-        arguments = {"subject": "写测试", "description": "覆盖状态透传"}
+        arguments = {"tasks": [{"subject": "写测试", "description": "覆盖状态透传"}]}
         direct = {
             "messages": [AIMessage(content="", tool_calls=[{"name": "TaskCreate", "args": arguments, "id": "outer"}])]
         }

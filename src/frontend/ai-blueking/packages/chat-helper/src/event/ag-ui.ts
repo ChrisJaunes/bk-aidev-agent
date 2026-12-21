@@ -80,9 +80,7 @@ import {
   IFlowAgentRestartCustomValue,
   RunFinishedOutcomeType,
 } from './type';
-import {
-  transferMessageApi2Message
-} from '../http/transform'
+import { transferMessageApi2Message } from '../http/transform';
 import { getActiveStreamTicket, lookupTranscriptController } from '../message/transcript-internal';
 
 import type { ISSEProtocol } from '../http/fetch';
@@ -582,6 +580,8 @@ export class AGUIProtocol implements ISSEProtocol {
         status: MessageStatus.Complete,
         messageId: event.messageId,
       };
+      const raw = (event as { rawEvent?: { data?: { message?: { property?: { goal_mode?: boolean } } } } }).rawEvent;
+      if (raw?.data?.message?.property?.goal_mode) created.property = { goal_mode: true };
       this.sseUserProjections.add(toRaw(created));
       this.messageModule.plusMessage(created);
       return;

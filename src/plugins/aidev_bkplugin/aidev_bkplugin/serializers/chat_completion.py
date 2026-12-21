@@ -73,7 +73,10 @@ class ChatCompletionRequestSerializer(serializers.Serializer):
 
     # 模型热更新：覆盖智能体原配置的 chat_model / non_thinking_llm，需在当前空间可用模型列表内
     model = serializers.CharField(
-        required=False, allow_blank=True, default="", help_text="热切换模型 llm_code，需在当前空间可用模型列表内"
+        required=False,
+        allow_blank=True,
+        default="",
+        help_text="热切换模型 llm_code，需在当前空间可用模型列表内",
     )
     # 思考深度只作用于本轮，不写回会话；超出模型支持范围时由网关降级到模型默认档
     reasoning_effort = serializers.ChoiceField(
@@ -95,6 +98,12 @@ class ChatCompletionRequestSerializer(serializers.Serializer):
         # 同时直接返回 ExecuteKwargs 实例，避免下游再做一次 model_validate。
         # API 渠道未传 mode 时默认 dontInterrupt；显式传入（含 default）原样保留。
         merged = {"stream": False, **(value or {})}
+        merged.pop("goal_binding", None)
+        if (
+            "goal_mode" in merged
+            and (merged.get("resume") or merged.get("goal_action") or merged.get("stream_mode") == "attach")
+        ) or (merged.get("goal_action") and (merged.get("resume") or merged.get("stream_mode") == "attach")):
+            raise serializers.ValidationError("Goal controls cannot be combined with attach or resume")
         apply_channel_mode_default(merged, (self.context or {}).get("channel_type") or "")
         username = (self.context or {}).get("username")
         try:

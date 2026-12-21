@@ -29,7 +29,7 @@ from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMes
 from langchain_core.runnables import Runnable, RunnableLambda
 from langchain_core.runnables.config import merge_configs
 from langchain_core.tools import BaseTool
-from openai import RateLimitError
+from openai import APIError, RateLimitError
 from tenacity import RetryError
 
 from aidev_agent.config import settings
@@ -171,6 +171,17 @@ def build_llm_with_tools(
         allowed_tool_names = {t.name for t in tools}
         chain = chain | RunnableLambda(lambda msg, _names=allowed_tool_names: _promote_message(msg, _names))
     return chain
+
+
+def _retry_internal_error(ctx: ProcessorContext, error: APIError) -> None:
+    """Retry only the failed model call, never the graph or a previously dispatched tool."""
+    if "an internal error occurred. retry once" not in str(error).lower():
+        raise error
+    recovery = ctx.model_chain_state
+    if not ctx.metadata.get("internal_error_retried") and recovery.max_retries:
+        ctx.metadata["internal_error_retried"] = True
+        raise RecoveryRetryError(AIMessage(content=""), "Transient model API error") from error
+    raise error
 
 
 def _exhaustion_fallback(ctx: ProcessorContext) -> ProcessorContext:
@@ -347,6 +358,8 @@ def _build_model_chain(
                     error=error,
                 )
             raise RetryableRateLimitError(ctx.response or AIMessage(content=""))
+        except APIError as error:
+            _retry_internal_error(ctx, error)
         ctx.response = response
         return ctx
 
@@ -429,6 +442,8 @@ def _build_model_chain(
                     error=error,
                 )
             raise RetryableRateLimitError(ctx.response or AIMessage(content=""))
+        except APIError as error:
+            _retry_internal_error(ctx, error)
         ctx.response = response
         return ctx
 
