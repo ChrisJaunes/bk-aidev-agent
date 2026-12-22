@@ -1,4 +1,4 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>小鲸目标管理与执行任务管理协议 v3.2</title><style>
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>小鲸目标管理与执行任务管理协议 v3.3</title><style>
   * { box-sizing: border-box }
   body {
     margin: 0; background: var(--background,#fff); color: var(--foreground,#19293e);
@@ -93,7 +93,7 @@ header,section{max-width:1020px}.panel h4{color:var(--blue);margin:20px 0 5px}.r
 a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
 details{scroll-margin-top:12px}summary b{font-weight:600}
 
-</style></head><body><main><header><div class="bar"><h1>小鲸目标管理与执行任务管理</h1><span class="version">正式契约 · v3.2</span></div>
+</style></head><body><main><header><div class="bar"><h1>小鲸目标管理与执行任务管理</h1><span class="version">正式契约 · v3.3</span></div>
 
 <p class="lead"><strong>目标管理</strong>决定用户要做什么、何时修改和停止。<strong>执行任务管理</strong>统一通过 <code>ACTIVITY_SNAPSHOT</code> 下发完整任务卡，固定 <code>activityType=&quot;GOAL&quot;</code>。普通对话拆任务也使用这张卡。一个版本一张实时卡，同版只更新，改目标才换卡。</p>
 <p class="lead"><strong>数据边界</strong>　会话详情保存当前目标。消息历史保存对话和用户每次修改目标的原文。任务列表与步骤状态只通过 SSE 同步，GOAL 活动消息不写入聊天历史。</p>

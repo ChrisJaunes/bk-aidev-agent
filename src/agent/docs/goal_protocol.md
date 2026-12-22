@@ -1,6 +1,6 @@
 # 小鲸目标与执行任务
 
-[接口契约 v3.2](../../../docs/agent/goal-task-protocol-v3.2.html)
+[接口契约 v3.3](../../../docs/agent/goal-task-protocol-v3.3.html)
 
 ## 启用
 
