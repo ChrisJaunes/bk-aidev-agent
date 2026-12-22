@@ -3,10 +3,11 @@ import type { IMediatorModule } from '../mediator';
 import { useGoals } from './goals';
 
 function setup() {
+  const get = vi.fn();
   const post = vi.fn().mockResolvedValue({ status: 'applied' });
   const goals = useGoals({
     session: { current: { value: { sessionCode: 'a' } } },
-    http: { fetchClient: { post } },
+    http: { fetchClient: { post, get }, agent: { steer: post } },
   } as unknown as IMediatorModule);
   const send = (goal_version: number, revision: number, overrides = {}, code = 'a') =>
     goals.receive(code, {
@@ -23,7 +24,7 @@ function setup() {
       },
     });
   goals.receive('a', { type: 'RUN_STARTED', runId: 'run' });
-  return { goals, send, post };
+  return { goals, send, post, get };
 }
 
 describe('GOAL snapshots', () => {
@@ -48,6 +49,17 @@ describe('GOAL snapshots', () => {
     expect(goals.card.value).toBeUndefined();
   });
 
+  it('accepts explicit retry after an unrelated ordinary task card', () => {
+    const { goals, send } = setup();
+    send(1, 2, { goal_status: 'failed' });
+    goals.receive('a', { type: 'RUN_STARTED', runId: 'ordinary' });
+    send(1, 1, { goal_id: 'ordinary-task', goal_content: '' });
+    expect(goals.current.value?.goal_status).toBe('failed');
+    goals.receive('a', { type: 'RUN_STARTED', runId: 'retry' });
+    send(1, 3);
+    expect(goals.current.value).toMatchObject({ goal_id: 'g', goal_status: 'running', run_id: 'retry' });
+  });
+
   it('binds deletion to the run and ignores late snapshots', async () => {
     const { goals, send, post } = setup();
     send(2, 3);
@@ -63,5 +75,27 @@ describe('GOAL snapshots', () => {
     send(2, 4);
     expect(goals.current.value).toBeNull();
     expect(goals.card.value).toBeUndefined();
+  });
+});
+
+describe('GOAL command receipts', () => {
+  it('surfaces a rejection after accepted delivery', async () => {
+    const { goals, send, post, get } = setup();
+    send(1, 1);
+    post.mockResolvedValue({ status: 'accepted' });
+    get.mockResolvedValue({ goal_command: { status: 'rejected', message: '无法暂停' } });
+    await expect(goals.control('a', goals.current.value!, 'pause_goal', 'p')).rejects.toThrow('无法暂停');
+    expect(get).toHaveBeenCalledWith('session/a/', { command_id: 'p' });
+    expect(goals.current.value?.goal_status).toBe('running');
+  });
+  it('settles unchanged edits without a new snapshot', async () => {
+    const { goals, send, post, get } = setup();
+    send(1, 1);
+    post.mockResolvedValue({ status: 'published' });
+    get.mockResolvedValue({ goal_command: { status: 'unchanged' } });
+    await expect(goals.control('a', goals.current.value!, 'edit', 'e', '算术')).resolves.toMatchObject({
+      status: 'unchanged',
+    });
+    expect(goals.card.value?.revision).toBe(1);
   });
 });

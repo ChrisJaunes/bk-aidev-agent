@@ -24,6 +24,7 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 class State(MessagesState):
     task_list: Annotated[list[TeamTaskRecord], merge_task_list]
     goal_run_id: str
+    goal_boundary: str
     goal_accepted_run: str
 
 
@@ -92,6 +93,7 @@ def interrupted_model(run, saver, config):
     run.start()
     with pytest.raises(RuntimeError, match="model unavailable"):
         compiled.invoke({"messages": [HumanMessage(content="Word")]}, config, durability="exit")
+    run.read_checkpoint = lambda: compiled.get_state(config)
     paused = run.end(error=True)[0]
     assert paused["goal_status"] == paused["tasks"][0]["status"] == "paused"
     return compiled.get_state(config)
@@ -155,3 +157,29 @@ def assert_restored_tools(resumed, snapshot):
     }
     resumed.boundary(final, [])
     assert resumed.read().current["goal_status"] == "completed"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("database", [True, False])
+def test_pause_ack_after_durable_graph_exit(database):
+    run = make_run()
+    run.start()
+    current = run.read().current
+    data = dict(
+        goal_id=current["goal_id"], run_id=run.run_id, expected_goal_version=1, command_id="pause", action="pause_goal"
+    )
+    goals.stop(run.key, data, None, manager=run.manager, session={})
+    controller = SteeringController()
+    controller.goals = run
+    graph = StateGraph(State)
+    graph.add_node("steer", build_input_gate(controller))
+    graph.add_edge(START, "steer")
+    graph.add_edge("steer", END)
+    saver = BKDjangoSaver(Checkpoint, Write) if database else MemorySaver()
+    compiled = graph.compile(checkpointer=saver)
+    config = {"configurable": {"thread_id": "pause"}}
+    run.read_checkpoint = lambda: compiled.get_state(config)
+    compiled.invoke({"messages": [HumanMessage(content="Word")]}, config, durability="exit")
+    assert controller.halted and goals.command_receipt(run.key, "pause")["status"] == "accepted"
+    assert run.end()[0]["goal_status"] == "paused"
+    assert goals.command_receipt(run.key, "pause")["status"] == "applied"

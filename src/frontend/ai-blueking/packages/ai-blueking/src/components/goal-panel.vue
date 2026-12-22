@@ -138,7 +138,7 @@
     if (!g) return;
     const session = code.value,
       text = draft.value;
-    const key = JSON.stringify([session, g.goal_id, action, text]);
+    const key = JSON.stringify([session, g.goal_id, action, action === 'edit' ? text : [g.goal_version, g.run_id]]);
     const id = retry?.key === key ? retry.id : props.helper.agent.newGoalCommand();
     retry = { key, id };
     error.value = '';
@@ -148,8 +148,12 @@
         if (draft.value === text) draft.value = undefined;
         retry = undefined;
       }
-    } catch {
-      if (code.value === session) error.value = '操作未确认，请核对目标状态后重试';
+    } catch (cause) {
+      if (code.value !== session || retry?.id !== id) return;
+      if (cause instanceof Error && cause.name === 'GoalRejected') {
+        retry = undefined;
+        error.value = cause.message;
+      } else error.value = '操作未确认，请核对目标状态后重试';
     }
   }
   function resume() {

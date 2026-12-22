@@ -1690,6 +1690,7 @@ class ReActAgentBuilder:
                 "_TaskState",
                 {
                     "goal_run_id": str,
+                    "goal_boundary": str,
                     "goal_accepted_run": str,
                     "task_list": Annotated[List[TeamTaskRecord], merge_task_list],
                 },

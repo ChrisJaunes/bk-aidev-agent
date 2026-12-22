@@ -1142,6 +1142,8 @@ class ChatCompletionAgent(BaseModel):
         # 平台传入的 messages 已包含完整历史，无需拼接
         # resume 时不能清checkpoint，否则 model 节点会拿到空 messages → 拒答。
         if execute_kwargs._goals and execute_kwargs._goals.manual:
+            if checkpoint_id := getattr(execute_kwargs._goals, "checkpoint_id", None):
+                cfg["configurable"]["checkpoint_id"] = checkpoint_id
             messages = execute_kwargs._goals.restore(agent_e.get_state(cfg), messages)
         elif not execute_kwargs.resume:
             self._sync_checkpoint_messages(agent_e, cfg)
@@ -1515,6 +1517,11 @@ class ChatCompletionAgent(BaseModel):
         )
 
         agui_entry.goals = execute_kwargs._goals
+        if agui_entry.goals:
+            # A retry can fork an earlier failed run. Validate the new head on exit.
+            latest = {**cfg, "configurable": dict(cfg["configurable"])}
+            latest["configurable"].pop("checkpoint_id", None)
+            agui_entry.goals.read_checkpoint = lambda: agent_e.get_state(latest)
         return self._stream_with_queue(
             agui_entry,
             agent_input,

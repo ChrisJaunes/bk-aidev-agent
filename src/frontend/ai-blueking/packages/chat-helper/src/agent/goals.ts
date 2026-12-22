@@ -20,6 +20,10 @@ export interface Receipt {
   message?: string;
 }
 
+class GoalRejected extends Error {
+  override name = 'GoalRejected';
+}
+
 export function useGoals(mediator: IMediatorModule) {
   const enabled = ref(false);
   const current = ref<GoalInfo | null>();
@@ -59,7 +63,9 @@ export function useGoals(mediator: IMediatorModule) {
     )
       return;
     epoch++;
-    if (prev && prev.goal_id !== next.goal_id) ignored.add(prev.goal_id);
+    // An ordinary task card may temporarily replace a failed goal before its explicit retry.
+    if (prev && prev.goal_id !== next.goal_id && (!prev.goal_content || next.goal_content)) ignored.add(prev.goal_id);
+    if (next.goal_content && detail && detail.goal_id !== next.goal_id) ignored.add(detail.goal_id);
     card.value = next;
     if (!next.goal_content) return;
     if (next.goal_status === 'cancelled') {
@@ -72,15 +78,21 @@ export function useGoals(mediator: IMediatorModule) {
     }
     current.value = { ...next, run_id: run };
   }
-  async function reconcile(code: string, id: string) {
+  async function reconcile(code: string, id?: string) {
     const ticket = epoch;
     const data = await mediator.http?.fetchClient.get<{
       session_property?: { goal_info?: GoalInfo };
       goal_command?: Receipt;
-    }>(`session/${encodeURIComponent(code)}/`, { command_id: id });
-    if (data && ticket === epoch && session.value === code) {
+    }>(`session/${encodeURIComponent(code)}/`, id ? { command_id: id } : {});
+    if (data && ticket === epoch && session.value === code && (!id || data.goal_command?.status === 'applied')) {
       current.value = data.session_property?.goal_info ?? null;
-      if (!current.value) card.value = undefined;
+      if (
+        !current.value ||
+        current.value.goal_version !== card.value?.goal_version ||
+        current.value.goal_id !== card.value.goal_id ||
+        current.value.goal_status !== card.value.goal_status
+      )
+        card.value = undefined;
     }
     return data?.goal_command;
   }
@@ -113,7 +125,16 @@ export function useGoals(mediator: IMediatorModule) {
       receipt = await reconcile(code, id);
       if (!receipt) throw error;
     }
-    if (receipt?.status === 'rejected') throw new Error(receipt.message);
+    // A successful delivery can still be rejected at the next graph boundary.
+    for (let attempt = 0; attempt < 12; attempt++) {
+      if (session.value !== code) return;
+      if (receipt?.status === 'rejected') throw new GoalRejected(receipt.message || '操作已被拒绝');
+      if (receipt?.status === 'applied' || receipt?.status === 'unchanged') break;
+      if (attempt === 11) throw new Error('操作结果尚未确认');
+      await new Promise(resolve => setTimeout(resolve, Math.min(250 * 2 ** attempt, 2000)));
+      if (session.value !== code) return;
+      receipt = await reconcile(code, id);
+    }
     if (action === 'cancel_goal' && session.value === code && receipt?.status === 'applied') {
       ignored.add(g.goal_id);
       if ((current.value ?? g).goal_id === g.goal_id) {

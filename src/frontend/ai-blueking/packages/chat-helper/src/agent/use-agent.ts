@@ -1021,6 +1021,21 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
         }),
         ...config,
         controller: chatAbortController,
+        onJsonResponse: goalControl?.goal_action
+          ? (value: unknown) => {
+              const receipt = value as { command_id?: string; status?: string; message?: string };
+              if (
+                receipt?.command_id !== goalControl.command_id ||
+                !['accepted', 'applied'].includes(receipt?.status ?? '')
+              ) {
+                onError(new Error(receipt?.message || '恢复请求未生效'));
+                return;
+              }
+              // No new stream for duplicate commands. Reuse the existing attach path.
+              void goals.reconcile(sessionCode, receipt.command_id).catch((): undefined => undefined);
+              onDone();
+            }
+          : undefined,
         onDone,
         onError,
         onMessage,
@@ -1429,7 +1444,11 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
     const record = { sessionCode, promise };
     pendingStop = record;
     try {
-      return await promise;
+      const result = await promise;
+      if (goals.session.value === sessionCode && goals.current.value?.goal_status === 'running') {
+        await goals.reconcile(sessionCode).catch((): undefined => undefined);
+      }
+      return result;
     } finally {
       if (pendingStop === record) {
         pendingStop = null;

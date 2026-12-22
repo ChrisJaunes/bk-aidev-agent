@@ -126,3 +126,18 @@ describe('FetchClient skipGlobalErrorHandler', () => {
     expect(globalErrorHandler).toHaveBeenCalledTimes(1);
   });
 });
+
+it('delivers a duplicate command receipt separately from SSE events', async () => {
+  const client = new FetchClient();
+  const receipt = { command_id: 'retry', status: 'applied' };
+  const onJsonResponse = vi.fn();
+  const onMessage = vi.fn();
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ data: receipt })));
+  try {
+    await client.streamRequest({ url: 'chat_completion/', onJsonResponse, onMessage });
+    expect(onJsonResponse).toHaveBeenCalledWith(receipt);
+    expect(onMessage).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

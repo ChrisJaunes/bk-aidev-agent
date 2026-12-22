@@ -303,7 +303,8 @@ def test_task_list_returns_all_tasks():
     assert subjects == {"Task 1", "Task 2"}
 
 
-def test_task_list_shows_open_blockers_only():
+@pytest.mark.parametrize("status", ["completed", "skipped"])
+def test_task_list_shows_open_blockers_only(status):
     tools = get_task_tools()
     create_tool = next(t for t in tools if t.name == "TaskCreate")
     update_tool = next(t for t in tools if t.name == "TaskUpdate")
@@ -328,11 +329,11 @@ def test_task_list_shows_open_blockers_only():
     list_result = list_tool.func(runtime=runtime4)
     content = json.loads(_extract_content(list_result))
     task2_info = next(t for t in content["tasks"] if t["task_id"] == blocked_id)
-    assert task2_info["blockedBy"] == [blocker_id]
+    assert task2_info["blocked_by"] == [blocker_id]
 
     # 完成阻塞任务
     runtime5 = make_runtime(task_list=task_list)
-    ur2 = update_tool.func(tasks=[dict(task_id=blocker_id, status="completed")], runtime=runtime5)
+    ur2 = update_tool.func(tasks=[dict(task_id=blocker_id, status=status, description="resolved")], runtime=runtime5)
     task_list = _extract_task_list(ur2)
 
     # 完成阻塞任务后
@@ -340,7 +341,7 @@ def test_task_list_shows_open_blockers_only():
     list_result2 = list_tool.func(runtime=runtime6)
     content2 = json.loads(_extract_content(list_result2))
     task2_info2 = next(t for t in content2["tasks"] if t["task_id"] == blocked_id)
-    assert task2_info2["blockedBy"] is None
+    assert task2_info2["blocked_by"] is None
 
 
 def test_get_task_tools_returns_four_tools():

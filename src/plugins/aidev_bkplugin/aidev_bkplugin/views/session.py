@@ -384,6 +384,23 @@ def _copy_session_content_payload(data):
     return payload
 
 
+def _merge_user_identity(data, payload):
+    prop = payload.get("property") or {}
+    merged = {**prop, **(data.get("property") or {})}
+    mid = goals.logical(data) or goals.logical(payload)
+    if mid:
+        data["message_id"] = mid
+        merged["builtin_property"] = {
+            **(prop.get("builtin_property") or {}),
+            **(merged.get("builtin_property") or {}),
+            "message_id": mid,
+        }
+    if "goal_mode" in prop:
+        merged["goal_mode"] = prop["goal_mode"]
+    if merged:
+        data["property"] = merged
+
+
 class ChatSessionContentViewSet(PluginViewSet):
     def create(self, request):
         username = request.user.username
@@ -396,7 +413,7 @@ class ChatSessionContentViewSet(PluginViewSet):
             prop = payload["property"] = dict(payload.get("property") or {})
             if "goal_mode" in prop and type(prop["goal_mode"]) is not bool:
                 return Response({"message": "property.goal_mode must be boolean"}, status=400)
-            prop.setdefault("turn_id", uuid4().hex)
+            prop["turn_id"] = prop.get("turn_id") or uuid4().hex
             mid = goals.logical(payload) or uuid4().hex
             payload["message_id"] = mid
             prop["builtin_property"] = {
@@ -405,8 +422,7 @@ class ChatSessionContentViewSet(PluginViewSet):
             }
         result = self.client.api.create_chat_session_content(json=payload, headers={"X-BKAIDEV-USER": username})
         if goals.enabled() and payload.get("role") == "user" and isinstance(result.get("data"), dict):
-            result["data"].setdefault("message_id", mid)
-            result["data"].setdefault("property", prop)
+            _merge_user_identity(result["data"], payload)
         return Response(data=result["data"])
 
     @action(["GET"], url_path="content", detail=False)
@@ -428,7 +444,14 @@ class ChatSessionContentViewSet(PluginViewSet):
         return Response(data=result["data"])
 
     def update(self, request, pk, **kwargs):
-        result = self.client.api.update_chat_session_content(path_params={"id": pk}, json=request.data)
+        payload = request.data
+        if goals.enabled():
+            prop = payload.get("property") or {}
+            if "goal_mode" in prop and type(prop["goal_mode"]) is not bool:
+                return Response({"message": "property.goal_mode must be boolean"}, status=400)
+        result = self.client.api.update_chat_session_content(path_params={"id": pk}, json=payload)
+        if goals.enabled() and isinstance(result.get("data"), dict) and payload.get("role") == "user":
+            _merge_user_identity(result["data"], payload)
         return Response(data=result["data"])
 
     @action(["POST"], url_path="batch_delete", detail=False)
@@ -442,6 +465,8 @@ class ChatSessionContentViewSet(PluginViewSet):
     def stop(self, request):
         message_handler = message_handler_factory.get()
         manager = SessionManager(username=request.user.username, resource_manager=self.get_resource_manager())
+        if "action" in request.data and request.data["action"] not in ("pause_goal", "cancel_goal"):
+            return Response({"code": "GOAL_ACTION_INVALID", "message": "未知停止操作"}, status=400)
         if request.data.get("action") in ("pause_goal", "cancel_goal"):
             code = request.data.get("session_code")
             if not goals.enabled() or not code or not (session := manager.retrieve_session(code)):

@@ -159,6 +159,12 @@ def TaskCreate(
     return _make_update_command(records, json.dumps({"tasks": created}, ensure_ascii=False), tool_call_id)
 
 
+def _open_blockers(task, tasks):
+    resolved = (TeamTaskStatus.COMPLETED, TeamTaskStatus.SKIPPED, TeamTaskStatus.DELETED)
+    active = {t.task_id for t in tasks if t.status not in resolved}
+    return [bid for bid in task.blocked_by or [] if bid in active]
+
+
 @tool
 def TaskGet(
     task_id: str,
@@ -175,18 +181,7 @@ def TaskGet(
     tasks = _get_task_list(state)
     for task in tasks:
         if task.task_id == task_id:
-            # 仅显示未完成的阻塞任务（排除已完成和已删除的）
-            open_blocked_by = []
-            if task.blocked_by:
-                for bid in task.blocked_by:
-                    blocker = next((t for t in tasks if t.task_id == bid), None)
-                    if blocker and blocker.status not in (
-                        TeamTaskStatus.COMPLETED,
-                        TeamTaskStatus.SKIPPED,
-                        TeamTaskStatus.DELETED,
-                    ):
-                        open_blocked_by.append(bid)
-
+            open_blocked_by = _open_blockers(task, tasks)
             result = {
                 "task_id": task.task_id,
                 "subject": task.subject,
@@ -308,7 +303,7 @@ def TaskUpdate(
 def TaskList(
     runtime: ToolRuntime = None,
 ) -> Command:
-    """列出任务列表中所有任务的摘要信息（task_id、subject、status、owner、blockedBy）。"""
+    """列出任务列表中所有任务的摘要信息（task_id、subject、status、owner、blocked_by）。"""
     state = runtime.state if runtime else None
     tool_call_id = runtime.tool_call_id if runtime else ""
 
@@ -319,21 +314,14 @@ def TaskList(
         if task.status == TeamTaskStatus.DELETED:
             continue
 
-        # 仅显示未完成的阻塞任务（排除已完成和已删除的）
-        open_blocked_by = []
-        if task.blocked_by:
-            for bid in task.blocked_by:
-                blocker = next((t for t in tasks if t.task_id == bid), None)
-                if blocker and blocker.status not in (TeamTaskStatus.COMPLETED, TeamTaskStatus.DELETED):
-                    open_blocked_by.append(bid)
-
+        open_blocked_by = _open_blockers(task, tasks)
         result.append(
             {
                 "task_id": task.task_id,
                 "subject": task.subject,
                 "status": task.status.value,
                 "owner": task.owner,
-                "blockedBy": open_blocked_by if open_blocked_by else None,
+                "blocked_by": open_blocked_by if open_blocked_by else None,
             }
         )
 

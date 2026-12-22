@@ -59,6 +59,13 @@ def test_edit_order(run):
     assert platform_session(run)["session_property"]["goal_info"] == goals.info(run.read())
 
 
+def saved(run, pending=()):
+    state = dict(
+        goal_run_id=run.run_id, goal_boundary=run.read().checkpoint["boundary"], messages=[HumanMessage(content="Word")]
+    )
+    run.read_checkpoint = Mock(return_value=SimpleNamespace(values=state, next=pending))
+
+
 def test_pause_resume(run):
     original = run.read().current
     params = dict(
@@ -66,7 +73,9 @@ def test_pause_resume(run):
     )
     assert goals.stop(run.key, params, None, manager=run.manager, session=platform_session(run))["status"] == "accepted"
     assert run.boundary({}, [])[-1]
-    run.end()
+    assert goals.command_receipt(run.key, "pause")["status"] == "accepted"
+    saved(run)
+    assert run.end()[0]["goal_status"] == "paused"
     assert goals.stop(run.key, params, None, manager=run.manager, session=platform_session(run))["status"] == "applied"
     kw = ExecuteKwargs(
         goal_action="continue",
@@ -112,6 +121,8 @@ def test_task_projection(run):
 @pytest.mark.parametrize("pending,stale", [(("tools",), False), (("model",), True)])
 def test_rejected_restore_preserves_original_run(run, pending, stale):
     run.boundary({}, [])
+    run.boundary({}, [])
+    saved(run, ("model",))
     goal = run.end(error=True)[0]
     kw = ExecuteKwargs(
         goal_action="continue",
@@ -156,7 +167,13 @@ def test_retry_legacy_failed_snapshot_after_tools(run, all_returned):
     if all_returned:
         messages.append(ToolMessage(content="ok", tool_call_id="b"))
     checkpoint = SimpleNamespace(
-        next=("steer",), values={"messages": messages, "goal_run_id": run.run_id, "task_list": [task]}
+        next=("steer",),
+        values={
+            "messages": messages,
+            "goal_run_id": run.run_id,
+            "goal_boundary": resumed.read().checkpoint["previous"]["checkpoint"]["boundary"],
+            "task_list": [task],
+        },
     )
     if not all_returned:
         with pytest.raises(goals.Conflict):
@@ -208,6 +225,8 @@ def test_platform_patch_contains_only_goal_info(value):
 
 
 def test_pause_delete_uses_platform_goal_and_clears_once(run):
+    run.boundary({}, [])
+    saved(run, ("model",))
     paused = run.end(error=True)[0]
     session = platform_session(run)
     assert session["session_property"]["goal_info"]["goal_status"] == "paused"
@@ -226,6 +245,8 @@ def test_pause_delete_uses_platform_goal_and_clears_once(run):
 
 
 def test_missing_platform_goal_does_not_use_local_checkpoint(run):
+    run.boundary({}, [])
+    saved(run, ("model",))
     goal = run.end(error=True)[0]
     kw = ExecuteKwargs(
         goal_action="continue",
@@ -273,6 +294,95 @@ def test_delete_platform_goal_without_local_checkpoint():
 
 def test_hard_stop_clears_goal(run):
     goals.hard_stop(run.key, run.run_id, run.manager, "s")
-    run.manager.update_goal_info.assert_called_with("s", None)
     assert run.end()[0]["goal_status"] == "cancelled"
+    run.manager.update_goal_info.assert_called_with("s", None)
     assert not run.read().current
+
+
+@pytest.mark.parametrize("target", [None, "old"])
+def test_cancel_requires_matching_target(run, target):
+    send = Mock()
+    data = dict(message_id="exit", goal_id=target, execute_kwargs={"goal_mode": "cancel"})
+    with pytest.raises(goals.Conflict, match="GOAL_NOT_EDITABLE"):
+        goals.publish(run.key, data, send)
+    send.assert_not_called()
+
+
+def test_failed_keeps_ordinary_message_separate(run):
+    run.boundary({}, [])
+    saved(run)
+    snapshot = run.read_checkpoint()
+    snapshot.config = {"configurable": {"checkpoint_id": "old-head"}}
+    assert run.end()[0]["goal_status"] == "failed"
+    run.manager.list_session_contents.return_value = [dict(role="user", content="why", message_id="u2")]
+    kw = ExecuteKwargs(stream=True, session_code="s")
+    goals.bind(run.key, kw, run.manager, None, session=platform_session(run))
+    ordinary = goals.GoalRun(kw.goal_binding, run.writer, run.manager)
+    assert not ordinary.manual and not ordinary.text
+    ordinary.start()
+    ordinary.end()
+    session = platform_session(run)
+    prior = session["session_property"]["goal_info"]
+    retry = ExecuteKwargs(
+        goal_action="retry",
+        goal_id=prior["goal_id"],
+        expected_goal_version=1,
+        previous_run_id=prior["run_id"],
+        command_id="retry",
+    )
+    goals.bind(run.key, retry, run.manager, None, session=session)
+    resumed = goals.GoalRun(retry.goal_binding, run.writer, run.manager)
+    assert resumed.checkpoint_id == "old-head"
+    assert resumed.restore(snapshot, [])[0].content == "Word"
+
+
+def test_pause_rejects_unconfirmed_checkpoint(run):
+    data = dict(
+        goal_id=run.read().current["goal_id"],
+        expected_goal_version=1,
+        run_id=run.run_id,
+        command_id="p",
+        action="pause_goal",
+    )
+    goals.stop(run.key, data, None, manager=run.manager, session=platform_session(run))
+    run.boundary({}, [])
+    saved(run)
+    run.boundary({}, [])
+    assert run.end()[0]["goal_status"] == "failed"
+    assert goals.command_receipt(run.key, "p")["status"] == "rejected"
+
+
+def test_hard_stop_keeps_safe_checkpoint(run):
+    run.boundary({}, [])
+    saved(run, ("model",))
+    goals.hard_stop(run.key, run.run_id, run.manager, "s")
+    assert run.end(error=True)[0]["goal_status"] == "paused"
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_resolve_lost_edit_response(run, committed):
+    item = edit(run, "edit", "PDF")
+    api = run.writer.client.api
+    api.create_chat_session_content.side_effect = lambda json, headers: {"data": {**json, "id": 9}}
+    previous = platform_session(run)
+    run.manager.update_goal_info.side_effect = TimeoutError("lost reply")
+    run.manager.retrieve_session.side_effect = lambda code: platform_session(run) if committed else previous
+    if committed:
+        assert run.apply(item, "m2", [], {})
+        assert goals.command_receipt(run.key, "edit")["status"] == "applied"
+        assert run.text == "PDF"
+        api.destroy_chat_session_content.assert_not_called()
+    else:
+        with pytest.raises(TimeoutError):
+            run.apply(item, "m2", [], {})
+        assert run.read().current["goal_version"] == 1 and run.text == "Word"
+        api.destroy_chat_session_content.assert_called_once_with(
+            path_params={"id": 9}, headers=run.writer._get_headers()
+        )
+
+
+def test_history_recovers_nested_message_id():
+    records = [{"role": "user", "property": {"builtin_property": {"message_id": "u1"}}}]
+    goals.restore_markers(records, {"u1"})
+    assert records[0]["message_id"] == "u1"
+    assert records[0]["property"]["goal_mode"] is True

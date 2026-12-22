@@ -523,3 +523,25 @@ def test_retrieve_preserves_platform_properties(monkeypatch, properties, command
     assert data["session_property"] == properties
     assert receipt.called == bool(command)
     assert ("goal_command" in data) == bool(command)
+
+
+def test_unknown_stop_action_never_calls_platform(monkeypatch):
+    api = MagicMock()
+    view = _view(session_mod.ChatSessionContentViewSet, api)
+    monkeypatch.setattr(session_mod.message_handler_factory, "get", MagicMock())
+    response = view.stop(_request(data={"session_code": "s", "action": "pause"}))
+    assert response.status_code == 400
+    api.stop_chat_session_content.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["create", "update"])
+def test_partial_goal_message_response(monkeypatch, method):
+    api = MagicMock()
+    view = _view(session_mod.ChatSessionContentViewSet, api)
+    monkeypatch.setattr(session_mod.goals, "enabled", lambda: True)
+    response = {"data": {"message_id": None, "property": {"extra": 1}}}
+    api.create_chat_session_content.return_value = api.update_chat_session_content.return_value = response
+    request = _request(data={"role": "user", "message_id": "u1", "property": {"goal_mode": True}})
+    result = view.create(request) if method == "create" else view.update(request, 1)
+    assert result.data["message_id"] == result.data["property"]["builtin_property"]["message_id"] == "u1"
+    assert result.data["property"]["goal_mode"] is True and result.data["property"]["extra"] == 1

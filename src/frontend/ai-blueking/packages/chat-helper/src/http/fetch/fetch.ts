@@ -73,7 +73,9 @@ export interface IResponse<T = unknown> {
   statusText: string;
 }
 
-export interface ISSEConfig extends ISSEProtocol, Omit<IRequestConfig, 'responseType'> {}
+export interface ISSEConfig extends ISSEProtocol, Omit<IRequestConfig, 'responseType'> {
+  onJsonResponse?: (value: unknown) => void;
+}
 
 export interface ISSEProtocol {
   onDone?: () => void;
@@ -479,6 +481,11 @@ export class FetchClient {
         return;
       }
 
+      if (wrappedConfig.onJsonResponse && fetchResponse.headers.get('content-type')?.includes('application/json')) {
+        const body = await fetchResponse.json();
+        wrappedConfig.onJsonResponse(body?.data ?? body);
+        return;
+      }
       wrappedConfig.onStart?.();
 
       reader = fetchResponse.body?.pipeThrough(new window.TextDecoderStream()).getReader();
