@@ -28,6 +28,22 @@ import { h } from 'vue';
 
 import { commonSVGProps } from '../common/icon';
 
+export const GoalIcon = h(
+  'svg',
+  {
+    viewBox: '0 0 20 20',
+    width: 16,
+    height: 16,
+    fill: 'none',
+    stroke: 'currentColor',
+    'stroke-width': 1.25,
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+    'aria-hidden': true,
+  },
+  [h('path', { d: 'M12 2.7a8 8 0 1 0 5.3 5.3M11 6.5a4 4 0 1 0 2.5 2.5M9.5 10.5l6-6m-1 1V3.7L17 1v2h2l-2.6 2.5z' })],
+);
+
 /**
  * 文档图标
  */

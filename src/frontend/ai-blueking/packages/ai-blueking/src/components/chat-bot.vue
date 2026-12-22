@@ -96,6 +96,7 @@
 </template>
 
 <script setup lang="ts">
+  import GoalTasks from './goal-tasks.vue';
   import GoalPanel from './goal-panel.vue';
   import { type VNode, computed, h, ref, useSlots, watch } from 'vue';
 
@@ -308,6 +309,20 @@
     isInitialized,
   });
 
+  // 按来源消息展示历史记录，当前快照覆盖同一来源的旧进度。
+  const goalRecords = computed(() => {
+    const live = chatHelper.value?.agent?.goals?.card.value;
+    type Card = NonNullable<typeof live>;
+    const records = new Map<string, Card>();
+    for (const message of messages.value) {
+      if (message.role !== 'activity' || message.activityType !== 'GOAL') continue;
+      const card = message.content as unknown as Card;
+      if (card?.goal_content && Array.isArray(card.tasks)) records.set(card.source_message_id, card);
+    }
+    if (live?.goal_content) records.set(live.source_message_id, live);
+    return records;
+  });
+
   const visibleSteers = computed(() => [...(isSteerEnabled.value ? pendingSteers.value : []), ...failedSteers.value]);
 
   // 5. 分支会话（须在工具栏动作之前，fork 作为内置 tool 处理）
@@ -350,7 +365,7 @@
    */
   const renderDefaultMessage = (slotProps: MessageSlotProps): VNode => {
     const { message, messageToolsStatus, onForkSourceClick, onInterruptResume } = slotProps;
-    return h(
+    const rendered = h(
       MessageRender,
       {
         message,
@@ -370,6 +385,8 @@
           }
         : undefined,
     );
+    const record = message.role === 'user' && goalRecords.value.get(String(message.messageId));
+    return record ? h('div', [rendered, h(GoalTasks, { card: record })]) : rendered;
   };
 
   const withRenderDefault = (slotProps: MessageSlotProps): ChatMessageSlotProps => ({

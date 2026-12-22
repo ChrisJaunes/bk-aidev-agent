@@ -3,46 +3,73 @@
     class="goal-panel"
     aria-label="目标与执行进度"
   >
+    <GoalTasks
+      v-if="card?.tasks?.length && (goal || !card.goal_content)"
+      :card="card"
+      progress
+    />
     <div
       v-if="goal"
-      class="goal-row"
+      class="goal-card"
     >
-      <b>{{ labels[goal.goal_status] }}</b>
-      <span class="goal-title">{{ goal.goal_content }}</span>
-      <button
-        v-if="
-          (goal.goal_status === 'running' && helper.agent.isChatting.value) ||
-          (goal.goal_status === 'paused' && !helper.agent.goalBlocked())
-        "
-        type="button"
-        @click="draft = goal.goal_content"
-      >
-        编辑
-      </button>
-      <button
-        v-if="goal.goal_status === 'running' && helper.agent.isChatting.value"
-        type="button"
-        @click="send('pause_goal')"
-      >
-        暂停
-      </button>
-      <button
-        v-if="
-          ['paused', 'failed'].includes(goal.goal_status) &&
-          !helper.agent.isChatting.value &&
-          !helper.agent.goalBlocked()
-        "
-        type="button"
-        @click="resume"
-      >
-        {{ goal.goal_status === 'paused' ? '继续' : '重试' }}
-      </button>
-      <button
-        type="button"
-        @click="send('cancel_goal')"
-      >
-        删除目标
-      </button>
+      <div class="goal-row">
+        <GoalIcon />
+        <span class="goal-label">{{
+          goal.goal_status === 'running' ? '进行中的目标' : labels[goal.goal_status] + '的目标'
+        }}</span>
+        <button
+          v-if="
+            (goal.goal_status === 'running' && helper.agent.isChatting.value) ||
+            (goal.goal_status === 'paused' && !helper.agent.goalBlocked())
+          "
+          type="button"
+          title="编辑目标"
+          aria-label="编辑目标"
+          @click="draft = goal.goal_content"
+        >
+          <EditIcon />
+        </button>
+        <button
+          v-if="goal.goal_status === 'running' && helper.agent.isChatting.value"
+          type="button"
+          title="暂停目标"
+          aria-label="暂停目标"
+          @click="send('pause_goal')"
+        >
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+          >
+            <path
+              stroke="currentColor"
+              stroke-width="2"
+              d="M5 2v12M11 2v12"
+            />
+          </svg>
+        </button>
+        <button
+          v-if="
+            ['paused', 'failed'].includes(goal.goal_status) &&
+            !helper.agent.isChatting.value &&
+            !helper.agent.goalBlocked()
+          "
+          type="button"
+          @click="resume"
+        >
+          {{ goal.goal_status === 'paused' ? '继续' : '重试' }}
+        </button>
+        <button
+          type="button"
+          title="删除目标"
+          aria-label="删除目标"
+          @click="send('cancel_goal')"
+        >
+          <DeleteIcon />
+        </button>
+      </div>
+      <div class="goal-title">{{ goal.goal_content }}</div>
     </div>
     <button
       v-if="!helper.agent.isChatting.value && (!goal || ['completed', 'failed'].includes(goal.goal_status))"
@@ -74,23 +101,6 @@
         取消
       </button>
     </form>
-    <details
-      v-if="card?.tasks?.length && (goal || !card.goal_content)"
-      open
-    >
-      <summary>
-        执行任务 · {{ card.tasks.filter(t => t.status === 'completed').length }}/{{ card.tasks.length }}
-      </summary>
-      <div
-        v-for="task in card.tasks"
-        :key="task.task_id"
-        class="goal-row"
-        :title="task.description"
-      >
-        <b>{{ labels[task.status] }}</b
-        ><span>{{ task.subject }}</span>
-      </div>
-    </details>
     <span
       v-if="error"
       role="alert"
@@ -100,6 +110,8 @@
 </template>
 <script setup lang="ts">
   import { computed, ref, watch } from 'vue';
+  import { GoalIcon, EditIcon, DeleteIcon } from '@blueking/chat-x';
+  import GoalTasks from './goal-tasks.vue';
   import type { IChatHelper } from '../types';
   const props = defineProps<{ helper: IChatHelper }>();
   const goals = props.helper.agent.goals;
@@ -108,12 +120,10 @@
   const error = ref('');
   const labels = {
     running: '执行中',
-    pending: '待执行',
     paused: '已暂停',
     completed: '已完成',
-    failed: '失败',
+    failed: '执行失败',
     cancelled: '已取消',
-    skipped: '已跳过',
   };
   const goal = goals.visible;
   const card = goals.card;
@@ -175,44 +185,79 @@
 </script>
 <style scoped>
   .goal-panel {
-    margin: 4px 16px;
-    color: #475366;
-    font-size: 13px;
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 1032px;
+    margin: 0 auto;
+    padding: 4px 16px;
     max-height: 32vh;
     overflow: auto;
+    color: #4d4f56;
+    font-size: var(--ai-font-size, 12px);
+    line-height: var(--ai-line-height, 20px);
+  }
+  .goal-panel:empty {
+    display: none;
+  }
+  .goal-card {
+    padding: 8px 12px;
+    background: white;
+    border: 1px solid #eaebf0;
+    border-radius: 16px;
+    box-shadow: 0 1px 8px #00000012;
   }
   .goal-row {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 5px 0;
+    gap: 4px;
+    color: #979ba5;
+  }
+  .goal-label {
+    flex: 1;
   }
   .goal-title,
   textarea {
-    flex: 1;
     min-width: 0;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+    margin-top: 4px;
   }
-  button,
-  summary {
+  textarea {
+    flex: 1;
+  }
+  button {
     cursor: pointer;
     color: #1768c4;
     border: 0;
     background: transparent;
     font: inherit;
   }
-  button[aria-pressed='true'],
-  details {
-    border-radius: 6px;
+  button[aria-label] {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: inherit;
+    padding: 0;
+    width: 22px;
+    height: 22px;
+    border-radius: 4px;
+  }
+  button[aria-label] :deep(svg) {
+    width: 14px;
+    height: 14px;
+  }
+  button:hover,
+  button[aria-pressed='true'] {
+    color: #1768c4;
     background: #edf5ff;
-    padding: 6px 10px;
+    border-radius: 4px;
   }
-  b {
-    flex: none;
-    font-weight: 500;
-  }
+  button[aria-label='删除目标']:hover,
   [role='alert'] {
     color: #bc3737;
+  }
+  button:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
   }
 </style>

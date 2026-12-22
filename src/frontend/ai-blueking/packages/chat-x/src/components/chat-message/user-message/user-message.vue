@@ -3,7 +3,7 @@
     <span
       v-if="props.property?.goal_mode === true"
       class="goal-label"
-      >目标</span
+      ><GoalIcon />目标</span
     >
     <CiteContent
       v-if="citeContent && typeof citeContent === 'string'"
@@ -121,6 +121,7 @@
   </div>
 </template>
 <script setup lang="ts">
+  import { GoalIcon } from '../../../icons/content';
   import { computed, nextTick, shallowRef, useTemplateRef } from 'vue';
 
   import { Button } from 'bkui-vue';
@@ -330,12 +331,11 @@
   };
 </script>
 <style lang="scss">
-  .goal-label {
-    color: #1768c4;
-    font-size: 12px;
-    padding: 2px 8px;
-    background: #e9f2ff;
-    border-radius: 4px;
+  .ai-user-message .goal-label {
+    display: inline-flex;
+    gap: 4px;
+    align-items: center;
+    color: #979ba5;
   }
   .ai-user-message {
     display: flex;

@@ -242,6 +242,14 @@ describe('UserMessage', () => {
       expect(wrapper.find('.ai-user-message').exists()).toBe(true);
     });
 
+    it('仅目标消息在气泡上方显示目标图标和标签', async () => {
+      wrapper = mount(UserMessage, { props: { content: '整理周报' } });
+      expect(wrapper.find('.goal-label').exists()).toBe(false);
+      await wrapper.setProps({ property: { goal_mode: true } });
+      expect(wrapper.get('.goal-label').text()).toBe('目标');
+      expect(wrapper.find('.goal-label svg').exists()).toBe(true);
+    });
+
     it('应该渲染 TextContent', () => {
       wrapper = mount(UserMessage, {
         props: {
