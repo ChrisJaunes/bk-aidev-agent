@@ -521,8 +521,8 @@ def test_retrieve_preserves_platform_properties(monkeypatch, properties, command
     monkeypatch.setattr(session_mod.goals, "command_receipt", receipt)
     data = view.retrieve(_request({"command_id": command}), "s").data
     assert data["session_property"] == properties
-    assert receipt.called == bool(command)
-    assert ("goal_command" in data) == bool(command)
+    receipt.assert_not_called()
+    assert data == {"session_property": properties}
 
 
 def test_unknown_stop_action_never_calls_platform(monkeypatch):

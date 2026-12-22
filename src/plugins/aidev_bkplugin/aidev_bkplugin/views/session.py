@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from aidev_agent.enums import ChannelType
+from aidev_agent.services.messages_handler.control import ControlInputError
 from aidev_agent.services.messages_handler.factory import message_handler_factory
 from aidev_agent.services.sandbox_pv_files import (
     SandboxFileError,
@@ -105,9 +106,6 @@ class ChatSessionViewSet(PluginViewSet):
 
     def retrieve(self, request, pk, **kwargs):
         result = self.client.api.retrieve_chat_session(path_params={"session_code": pk})
-        if goals.enabled() and (command := request.query_params.get("command_id")):
-            key = goals.scope(self.get_resource_manager(), self.get_username(), pk)
-            result["data"]["goal_command"] = goals.command_receipt(key, command)
         return Response(data=result["data"])
 
     @action(["POST"], url_path="ai_rename", detail=True)
@@ -476,11 +474,7 @@ class ChatSessionContentViewSet(PluginViewSet):
                 receipt = goals.stop(
                     key,
                     request.data,
-                    lambda: manager.stop_chat_content(
-                        {"session_code": code, "run_id": request.data["run_id"]},
-                        run_id=request.data["run_id"],
-                        message_handler=message_handler,
-                    ),
+                    lambda marker: message_handler.publish_current_control(code, marker, "goal-control"),
                     manager=manager,
                     session=session,
                 )
@@ -490,6 +484,8 @@ class ChatSessionContentViewSet(PluginViewSet):
                 )
             except goals.Conflict as exc:
                 return exc.response()
+            except ControlInputError:
+                return Response({"code": "STEER_RUN_ENDED", "message": "执行已结束，请核对目标状态"}, status=409)
         run_id = request.data.get("run_id") or None
         if goals.enabled() and (code := request.data.get("session_code")):
             if not manager.retrieve_session(code):

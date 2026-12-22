@@ -106,6 +106,8 @@ class ChatSteerViewSet(PluginViewSet):
                 },
                 status=503,
             )
+        if isinstance(status, dict):
+            return Response({"session_code": session_code, "message_id": data["message_id"], **status})
         return Response(
             {
                 "session_code": session_code,

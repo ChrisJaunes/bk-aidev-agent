@@ -38,6 +38,7 @@ describe('GOAL snapshots', () => {
     expect(goals.card.value).toMatchObject({ goal_version: 2, revision: 3, goal_status: 'running' });
     send(2, 4, { goal_status: 'completed' });
     expect(goals.current.value?.goal_status).toBe('completed');
+    expect(goals.visible.value).toBeNull();
   });
 
   it('keeps ordinary tasks only for the current run', () => {
@@ -82,20 +83,20 @@ describe('GOAL command receipts', () => {
   it('surfaces a rejection after accepted delivery', async () => {
     const { goals, send, post, get } = setup();
     send(1, 1);
-    post.mockResolvedValue({ status: 'accepted' });
-    get.mockResolvedValue({ goal_command: { status: 'rejected', message: '无法暂停' } });
+    post
+      .mockResolvedValueOnce({ status: 'accepted' })
+      .mockResolvedValueOnce({ status: 'rejected', message: '无法暂停' });
     await expect(goals.control('a', goals.current.value!, 'pause_goal', 'p')).rejects.toThrow('无法暂停');
-    expect(get).toHaveBeenCalledWith('session/a/', { command_id: 'p' });
+    expect(get).not.toHaveBeenCalled();
+    expect(post.mock.calls[0]).toEqual(post.mock.calls[1]);
     expect(goals.current.value?.goal_status).toBe('running');
   });
   it('settles unchanged edits without a new snapshot', async () => {
     const { goals, send, post, get } = setup();
     send(1, 1);
-    post.mockResolvedValue({ status: 'published' });
-    get.mockResolvedValue({ goal_command: { status: 'unchanged' } });
-    await expect(goals.control('a', goals.current.value!, 'edit', 'e', '算术')).resolves.toMatchObject({
-      status: 'unchanged',
-    });
+    post.mockResolvedValue({ status: 'unchanged' });
+    await expect(goals.confirm('a', post, { status: 'published' })).resolves.toMatchObject({ status: 'unchanged' });
+    expect(get).not.toHaveBeenCalled();
     expect(goals.card.value?.revision).toBe(1);
   });
 });

@@ -878,6 +878,36 @@ describe('agent.steer & pendingSteers', () => {
     expect(harness.agent.pendingSteers.value).toEqual([]);
   });
 
+  it.each([true,false])('waits for the old stream before resubmitting a paused edit (snapshot %s)', async snapshot => {
+    const h = createHarness();
+    const old = await startRunningStream(h);
+    const g = {
+      goal_id: 'g', goal_version: 1, run_id: 'r', goal_status: 'running' as const,
+      goal_content: 'Word', source_message_id: 'u',
+    };
+    h.agent.goals.current.value = g;
+    h.steerHttp.mockRejectedValueOnce({ response: { status: 409, data: { code: STEER_RUN_ENDED_CODE } } });
+    const edit = h.agent.editGoal('s1', g, 'PDF', 'e');
+    await flush();
+    expect(h.steerHttp.mock.calls[0][0]).toMatchObject({
+      message_id: 'e', input: 'PDF', goal_id: 'g', execute_kwargs: { goal_mode: 'enable' },
+    });
+    expect(h.plusMessageHttp).not.toHaveBeenCalled();
+    const paused = { ...g, goal_status: 'paused' as const };
+    const get = vi.fn().mockResolvedValue({session_property:{goal_info:paused}});
+    Object.assign(h.mediator.http!.fetchClient, {get});
+    if (snapshot) h.agent.goals.current.value = paused;
+    old.onMessage({ type: EventType.RunFinished, runId: 'r', threadId: 's1' });
+    old.onDone();
+    await edit;
+    if (!snapshot) expect(get).toHaveBeenCalledWith('session/s1/', {});
+    expect(h.plusMessageHttp).toHaveBeenCalledTimes(1);
+    expect(h.streamRequest).toHaveBeenCalledTimes(2);
+    expect(h.lastStreamCallbacks().data.execute_kwargs).toMatchObject({
+      goal_id: 'g', goal_mode: 'enable', previous_run_id: 'r', expected_goal_version: 1,
+    });
+  });
+
   it('steer 遇到 409 STEER_RUN_ENDED 且旧流仍在接收时，等待旧流完整结束后再降级为新一轮 chat_completion', async () => {
     const harness = createHarness();
     const oldCallbacks = await startRunningStream(harness);
@@ -1734,4 +1764,15 @@ describe('agent.steer & pendingSteers', () => {
     expect(harness.agent.isChatting.value).toBe(true);
     expect(harness.streamRequest).toHaveBeenCalledTimes(3);
   });
+});
+
+it('uses the ordered steer fallback for a paused goal edit', async () => {
+  const h = createHarness();
+  const g = {goal_id:'g',goal_version:2,run_id:'r',goal_status:'paused' as const,goal_content:'Word',source_message_id:'u'};
+  h.agent.goals.reset('s1');
+  h.agent.goals.current.value = g;
+  await h.agent.editGoal('s1',g,'PDF','e');
+  expect(h.steerHttp).not.toHaveBeenCalled();
+  expect(h.plusMessageHttp).toHaveBeenCalledTimes(1);
+  expect(h.lastStreamCallbacks().data.execute_kwargs).toMatchObject({goal_id:'g',goal_mode:'enable',previous_run_id:'r',expected_goal_version:2});
 });

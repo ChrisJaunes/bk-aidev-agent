@@ -159,10 +159,10 @@ def restore_markers(records, ids):
                 item["property"] = {**(item.get("property") or {}), "goal_mode": True}
 
 
-def source(contents):
+def source(contents, *, after=None):
     pending = []
     for item in reversed(contents):
-        if item.get("role") != "user":
+        if item.get("role") != "user" or (after and logical(item) == after):
             break
         if not ((item.get("property") or {}).get("builtin_property") or {}).get("steering"):
             pending.append(item)
@@ -186,17 +186,22 @@ def bind(key, kw, manager, handler, *, session):
     current = (session.get("session_property") or {}).get("goal_info")
     status = (current or {}).get("goal_status")
     action = kw.goal_action
-    followup = not action and not kw.resume and kw.goal_mode == "keep" and status == "paused"
-    # Ordinary questions after failure have their own run. Keep a single recovery
-    # cursor for the platform goal, without duplicating the goal summary.
+    followup = not action and not kw.resume and kw.goal_mode == "keep" and status in ("paused", "failed")
+    revising = kw.goal_mode == "enable" and bool(kw.goal_id)
+    if revising:
+        check(current, kw.model_dump(), "previous_run_id")
+        if status not in ("paused", "failed"):
+            raise Conflict("GOAL_NOT_EDITABLE")
+        followup = True
+    # A session written before follow-ups were enabled may carry a saved recovery cursor.
     recovery = state.get("recovery")
     if (
         recovery
+        and current
         and not state.get("active")
         and not state.get("interrupt")
-        and (action or kw.goal_mode == "cancel")
-        and current
         and recovery["run_id"] == current["run_id"]
+        and (action or followup or kw.goal_mode == "cancel")
     ):
         row.run_id = recovery["run_id"]
         row.checkpoint = state = recovery["checkpoint"]
@@ -243,14 +248,26 @@ def bind(key, kw, manager, handler, *, session):
             return
         previous = dict(run_id=row.run_id, checkpoint=deepcopy(state))
         kw.turn_id = state.get("turn", "")
-        if followup:
+        if followup and kw.input and not revising:
+            # The SDK appends inline input before assembling the graph messages.
+            state.setdefault("supplements", []).append(kw.input)
+        elif followup:
             if kw.input or kw.persist_input:
                 raise Conflict("GOAL_SAVED_INPUT_REQUIRED")
-            item = source(manager.list_session_contents(kw.session_code))
+            # A failed run may have produced no assistant message between user turns.
+            item = source(manager.list_session_contents(kw.session_code), after=state.get("origin"))
             if logical(item) == state.get("origin"):
                 raise Conflict("GOAL_DUPLICATE_START")
             state["origin"] = logical(item)
-            state.setdefault("supplements", []).append(plain(item["content"]))
+            text = plain(item["content"])
+            if revising:
+                if not text.strip() or not (item.get("property") or {}).get("goal_mode"):
+                    raise Conflict("GOAL_SOURCE_CHANGED")
+                if text != row.current["goal_content"]:
+                    state["cancel"] = change(row.current, "cancelled", reason="revised")
+                    row.current = card(logical(item), text, row.current)
+            else:
+                state.setdefault("supplements", []).append(text)
     else:
         if status == "paused" and kw.goal_mode != "cancel":
             raise Conflict("GOAL_NOT_RESUMABLE")
@@ -269,7 +286,7 @@ def bind(key, kw, manager, handler, *, session):
         kw.turn_id = (item.get("property") or {}).get("turn_id") or kw.turn_id or uuid4().hex
         if state.get("origin") == mid:
             raise Conflict("GOAL_DUPLICATE_START")
-        if status in ("failed", "completed") and kw.goal_mode == "keep" and current["run_id"] == row.run_id:
+        if status == "completed" and kw.goal_mode == "keep" and current["run_id"] == row.run_id:
             recovery = dict(run_id=row.run_id, checkpoint=state)
         state = {"origin": mid, "turn": kw.turn_id}
         if recovery and kw.goal_mode == "keep" and current and recovery["run_id"] == current["run_id"]:
@@ -290,7 +307,10 @@ def bind(key, kw, manager, handler, *, session):
         "interrupt": False,
         "safe": False,
         "resume": bool(kw.resume),
-        "manual": bool(action or followup),
+        # An unsafe failed graph must not replay tools. A new user turn can still
+        # replan from the persisted conversation and the last known task records.
+        "manual": bool(action or (followup and (status != "failed" or state.get("safe")))),
+        "revising": revising,
         "followup": bool(followup),
         "previous": previous,
         "command": obj.key if action else None,
@@ -302,13 +322,19 @@ def bind(key, kw, manager, handler, *, session):
 def publish(key, data, send):
     row = GoalSession.objects.select_for_update().filter(pk=key).first()
     mode = data["execute_kwargs"].get("goal_mode", "keep")
+    if data["message_id"].startswith("goal-control-"):
+        raise Conflict("GOAL_COMMAND_CONFLICT")
     if not row or not row.checkpoint.get("active") and mode == "keep":
         if mode in ("enable", "cancel"):
             raise Conflict("GOAL_NOT_EDITABLE")
         return send()
     obj, new = command(row, data["message_id"], data)
     if not new:
+        if mode in ("enable", "cancel") and obj.receipt["status"] != "accepted":
+            return command_receipt(key, data["message_id"])
         return obj.receipt.get("delivery", "published")
+    if mode == "enable" and not row.checkpoint.get("active") and not row.checkpoint.get("removed"):
+        raise Conflict("STEER_RUN_ENDED")
     if mode in ("enable", "cancel") and (
         not info(row)
         or data.get("goal_id") != row.current["goal_id"]
@@ -316,8 +342,11 @@ def publish(key, data, send):
         or not row.checkpoint.get("active")
     ):
         raise Conflict("GOAL_NOT_EDITABLE")
-    if row.checkpoint.get("pause") or row.checkpoint.get("stopping"):
-        raise Conflict("GOAL_PAUSING")
+    barrier = row.checkpoint.get("barrier")
+    if barrier or row.checkpoint.get("stopping") or row.checkpoint.get("halting"):
+        if barrier and barrier["action"] == "pause_goal" and mode != "cancel":
+            raise Conflict("STEER_RUN_ENDED")
+        raise Conflict("GOAL_ENDED")
     obj.receipt.update(goal_id=row.current.get("goal_id", ""), mode=mode, run=row.run_id)
     obj.receipt["delivery"] = send()
     obj.save()
@@ -325,7 +354,7 @@ def publish(key, data, send):
 
 
 @transaction.atomic
-def stop(key, data, stop_run, *, manager, session):
+def stop(key, data, enqueue, *, manager, session):
     row, _ = GoalSession.objects.select_for_update().get_or_create(pk=key)
     action = data["action"]
     obj, new = command(row, data.get("command_id"), data)
@@ -336,26 +365,24 @@ def stop(key, data, stop_run, *, manager, session):
     check(current, data, "run_id")
     if not active and current["goal_status"] == "running":
         raise Conflict("GOAL_STALE")
-    if action == "pause_goal":
-        if (
-            not active
-            or current["goal_status"] != "running"
-            or row.checkpoint.get("pause")
-            or row.checkpoint.get("stopping")
-        ):
-            raise Conflict("GOAL_NOT_RESUMABLE")
-        row.checkpoint["pause"] = obj.key
-    elif action == "cancel_goal":
+    if action not in ("pause_goal", "cancel_goal"):
+        raise Conflict("GOAL_ACTION_INVALID")
+    if active and current["goal_status"] == "running":
+        if row.checkpoint.get("barrier") or row.checkpoint.get("stopping"):
+            raise Conflict("GOAL_PAUSING")
+        # The control marker and ordinary inputs cross the very same FIFO. The
+        # session lock prevents a later publish from passing a terminal marker.
+        marker = "goal-control-" + uuid4().hex
+        row.checkpoint["barrier"] = dict(action=action, key=obj.key, marker=marker)
+        enqueue(marker)
+    elif action == "pause_goal":
+        raise Conflict("GOAL_NOT_RESUMABLE")
+    else:
         manager.update_goal_info(data["session_code"], None)
-        frame = change(row.current, "cancelled", reason="removed") if active else None
         row.current = {}
-        row.checkpoint = dict(removed=True, terminal=frame, origin=row.checkpoint.get("origin"))
+        row.checkpoint = dict(removed=True, origin=row.checkpoint.get("origin"))
         settle(obj, "applied", goal_version=current["goal_version"], goal_status="cancelled")
         reject_pending(row)
-        if active:
-            transaction.on_commit(stop_run)
-    else:
-        raise Conflict("GOAL_ACTION_INVALID")
     row.save()
     return obj.receipt
 
@@ -511,7 +538,7 @@ class GoalRun:
                 final
                 and not inputs
                 and not cp.get("stopping")
-                and not cp.get("pause")
+                and not cp.get("barrier")
                 and (accepted if self.text else bool(rows))
                 and all(t["status"] in ("completed", "skipped") for t in rows)
             )
@@ -520,20 +547,14 @@ class GoalRun:
         if halt:
             inputs = []
             cp["halting"] = True
-        if pause := cp.get("pause"):
-            obj = GoalCommand.objects.get(pk=pause)
-            if current["goal_status"] == "running" and not inputs:
-                # Halt dispatch first. The graph commits this node only after it returns.
-                cp["halting"] = True
-                halt = True
-            else:
-                cp.pop("pause")
-                settle(
-                    obj,
-                    "rejected",
-                    code="GOAL_NOT_RESUMABLE",
-                    message="当前无法安全暂停",
-                )
+        if barrier := cp.get("barrier"):
+            for index, item in enumerate(inputs):
+                if item["message_id"] == barrier["marker"]:
+                    # Apply every preceding edit before settling the stop in end().
+                    inputs = inputs[:index]
+                    cp["halting"] = halt = True
+                    cp["pause" if barrier["action"] == "pause_goal" else "delete"] = barrier["key"]
+                    break
         if self.text and current["goal_status"] != previous_status:
             self.manager.update_goal_info(self.writer.session_code, info(row))
         row.save()
@@ -544,7 +565,8 @@ class GoalRun:
         row = self.read()
         obj = GoalCommand.objects.filter(pk=digest(row.key, item["message_id"])).first()
         if not obj:
-            return True
+            # A control marker must never become a HumanMessage if a publisher rolls back.
+            return not item["message_id"].startswith("goal-control-")
         rec = obj.receipt
         current = row.current
         if rec["status"] != "accepted":
@@ -598,6 +620,9 @@ class GoalRun:
             raise ValueError("Goal edit persistence was not confirmed")
         source_id = logical(saved) or message_id
         item["display"] = {"property": prop, "goal_saved": True, "id": source_id}
+        # change() projects cancellation onto the old card only. Preserve the
+        # unmodified records for the next version and for the model's TaskList.
+        inherited = deepcopy(current["tasks"])
         emit(
             item.setdefault("before", []),
             change(current, "cancelled", reason="revised" if edit else "mode_cancelled"),
@@ -606,7 +631,7 @@ class GoalRun:
         row.current = card(source_id, new_text, current if edit else None)
         if edit:
             remember_marker(row.key, source_id)
-            emit(item.setdefault("after", []), change(row.current))
+            emit(item.setdefault("after", []), change(row.current, tasks=inherited))
         target = info(row)
         try:
             self.manager.update_goal_info(self.writer.session_code, target)
@@ -624,8 +649,10 @@ class GoalRun:
         self.text = new_text
         if edit:
             self.markers.add(source_id)
-        row.checkpoint["tasks"] = []
-        update.update(task_list=Overwrite([]), goal_accepted_run="")
+        if not edit:
+            row.checkpoint["tasks"] = []
+            update["task_list"] = Overwrite([])
+        update["goal_accepted_run"] = ""
         row.save()
         settle(
             obj,
@@ -647,9 +674,6 @@ class GoalRun:
     def _end(self, error, interrupt):
         row = self.read()
         cp = row.checkpoint
-        if frame := cp.pop("terminal", None):
-            row.save()
-            return [frame]
         if not cp.get("active"):
             return []
         if cp.get("previous"):
@@ -659,13 +683,25 @@ class GoalRun:
         cp.update(active=False, interrupt=interrupt)
         current = row.current
         frame = None
-        if current["goal_status"] == "running" and (current["revision"] or current["goal_content"]):
+        cp.pop("barrier", None)
+        delete = cp.pop("delete", None)
+        if delete and self.text:
+            frame = change(current, "cancelled", reason="removed")
+            settle(
+                GoalCommand.objects.get(pk=delete),
+                "applied",
+                goal_version=current["goal_version"],
+                goal_status="cancelled",
+            )
+            row.checkpoint = cp = dict(removed=True, origin=cp.get("origin"))
+            row.current = {}
+        elif current["goal_status"] == "running" and (current["revision"] or current["goal_content"]):
             stopping = cp.pop("stopping", False)
             halting = cp.pop("halting", False)
             pause = cp.pop("pause", None)
             safe = not interrupt and self._verify_checkpoint(cp, terminal=not error and (halting or not stopping))
             cp["safe"] = safe
-            if stopping and not safe:
+            if stopping and not safe and not self.text:
                 frame = change(current, "cancelled", reason="user_stop")
                 cp["removed"] = True
             elif interrupt or (safe and (error or stopping or halting)):
@@ -691,12 +727,16 @@ def prepare(agent, kw, manager):
     row = run.read()
     if not row.checkpoint.get("active") or not row.current:
         raise Conflict("GOAL_STALE")
-    if not kw.resume and not kw.goal_action:
+    if not kw.resume and not kw.goal_action and not kw.input:
         users = [m for m in agent.chat_history if m.role == "user"]
         if (
             not users
             or logical(users[-1].model_dump()) != row.checkpoint["origin"]
-            or (not run.manual and run.text and plain(users[-1].content) != run.text)
+            or (
+                (not row.checkpoint.get("followup") or row.checkpoint.get("revising"))
+                and run.text
+                and plain(users[-1].content) != run.text
+            )
         ):
             raise Conflict("GOAL_SOURCE_CHANGED")
     kw._goals = run
@@ -717,7 +757,7 @@ def _release(binding):
                 settle(GoalCommand.objects.get(pk=key), "rejected", code="GOAL_NOT_RESUMABLE", message="恢复未启动")
             row.run_id = previous["run_id"]
             row.checkpoint = previous["checkpoint"]
-            _release_card(row)
+            row.current = {}
             row.save()
             return
         row.checkpoint.update(active=False, safe=False)

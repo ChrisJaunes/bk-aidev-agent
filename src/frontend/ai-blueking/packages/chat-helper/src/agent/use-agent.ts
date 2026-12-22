@@ -25,7 +25,7 @@
  */
 
 import { ref, toRaw } from 'vue';
-import { useGoals } from './goals';
+import { useGoals, type GoalInfo, type Receipt } from './goals';
 
 import {
   AGUIProtocol,
@@ -1032,7 +1032,7 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
                 return;
               }
               // No new stream for duplicate commands. Reuse the existing attach path.
-              void goals.reconcile(sessionCode, receipt.command_id).catch((): undefined => undefined);
+              void goals.reconcile(sessionCode).catch((): undefined => undefined);
               onDone();
             }
           : undefined,
@@ -1068,9 +1068,11 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
     property?: IMessageProperty,
     model?: string,
     reasoningEffort?: ReasoningEffort | null,
+    edit?: GoalInfo,
   ): Promise<void> => {
     const enableGoal =
-      !isSteerFallback && info.value?.goalProtocol === 3 && (goals.enabled.value || property?.goal_mode === true);
+      !!edit ||
+      (!isSteerFallback && info.value?.goalProtocol === 3 && (goals.enabled.value || property?.goal_mode === true));
     if (enableGoal) property = { ...property, goal_mode: true };
     const initialSessionCode = mediator.session?.current?.value?.sessionCode;
     const turnId = advanceTurn(isSteerFallback);
@@ -1136,7 +1138,16 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
       config,
       reasoningEffort,
       turnId,
-      goalControl: enableGoal ? { goal_mode: 'enable' } : undefined,
+      goalControl: edit
+        ? {
+            goal_mode: 'enable',
+            goal_id: edit.goal_id,
+            expected_goal_version: edit.goal_version,
+            previous_run_id: edit.run_id,
+          }
+        : enableGoal
+          ? { goal_mode: 'enable' }
+          : undefined,
     });
   };
 
@@ -1521,6 +1532,7 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
   };
 
   interface ISteerExecutionTask {
+    edit?: GoalInfo;
     boundTurnId: number;
     config?: IRequestConfig;
     content: IUserMessage['content'];
@@ -1713,6 +1725,25 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
           continue;
         }
 
+        if (head.edit && goals.visible.value?.goal_status === 'running') {
+          // The final snapshot can be lost when the previous stream closes.
+          await goals.reconcile(head.sessionCode).catch((): undefined => undefined);
+        }
+        const edit = head.edit && goals.visible.value;
+        if (
+          head.edit &&
+          (!isDrainOwner() ||
+            head.boundTurnId !== activeTurnId ||
+            !isSameActiveSession(head.sessionCode) ||
+            hasActiveHitlGate(head.boundTurnId) ||
+            !edit ||
+            edit.goal_id !== head.edit.goal_id ||
+            edit.run_id !== head.edit.run_id ||
+            !['paused', 'failed'].includes(edit.goal_status))
+        ) {
+          rejectFallbackTasks([head, ...siblingTasks], new Error('目标已变化，请确认后再编辑'));
+          continue;
+        }
         removePendingSteer(head.item.messageId);
         const nextTurnId = activeTurnId + 1;
         const handoff = {
@@ -1732,6 +1763,7 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
           head.property,
           head.model,
           head.resolvedReasoningEffort,
+          edit ?? undefined,
         );
         const outcome = await raceWithDrainCancel(startPromise, isDrainOwner);
         if (steerFallbackHandoff === handoff) {
@@ -1930,6 +1962,10 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
         reasoningEffort: resolvedReasoningEffort,
       });
 
+      if (task.edit) {
+        data.goal_id = task.edit.goal_id;
+        (data.execute_kwargs as Record<string, unknown>).goal_mode = 'enable';
+      }
       const userSkipGlobalErrorHandler = config?.skipGlobalErrorHandler;
       const steerConfig: IRequestConfig = {
         ...config,
@@ -1955,6 +1991,14 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
         // 已同步发出本条 HTTP 请求，可释放后继新改道的旧轮归类屏障
         claimPredecessorSlot();
         const response = await httpPromise;
+        if (task.edit) {
+          await goals.confirm(
+            sessionCode,
+            async () => (await mediator.http?.agent.steer(data, url, steerConfig)) as Receipt,
+            response as Receipt,
+          );
+          removePendingSteer(messageId);
+        }
         if (isPlainRecord(response)) {
           const serverMessageId = toNonEmptyString(response.message_id);
           if (
@@ -2067,17 +2111,13 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
    * 若尚未收到 RUN_STARTED 则先入 UI 待插入列表并排队等待；
    * 若后端返回 409 STEER_RUN_ENDED（旧 run 已结束但前端旧 SSE 尚未接收完），等当前流自然收尾后按 FIFO 串行降级为新一轮 chat_completion。
    */
-  const steer = async ({
-    sessionCode,
-    content,
-    property,
-    model,
-    reasoningEffort,
-    url,
-    config,
-  }: ISteerParams): Promise<ISteerItem> => {
+  const steer = async (
+    { sessionCode, content, property, model, reasoningEffort, url, config }: ISteerParams,
+    edit?: GoalInfo,
+    editId?: string,
+  ): Promise<ISteerItem> => {
     if (isFlowAgent()) throw new Error(STEER_FLOW_BLOCKED_MESSAGE);
-    const messageId = generateMessageId();
+    const messageId = editId ?? generateMessageId();
     const item: ISteerItem = {
       messageId,
       sessionCode,
@@ -2091,6 +2131,7 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
 
     const task: ISteerExecutionTask = {
       item,
+      edit,
       seq: ++steerSeq,
       boundTurnId: activeTurnId,
       steerGeneration,
@@ -2119,6 +2160,9 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
       return enqueueSteerFallback(task);
     }
 
+    if (edit && !hasOpenStreamForSession(sessionCode) && !isWaitingForRunStart(sessionCode)) {
+      return enqueueSteerFallback(task);
+    }
     return runSteerTask(task);
   };
 
@@ -2143,6 +2187,8 @@ export const useAgent = (mediator: IMediatorModule, protocol: ISSEProtocol) => {
     goals,
     newGoalCommand: generateMessageId,
     goalBlocked: () => hasPendingHitlInterrupt(mediator.message?.list.value),
+    editGoal: (sessionCode: string, goal: GoalInfo, content: string, id: string) =>
+      steer({ sessionCode, content }, goal, id),
     resumeGoal: (goalControl: Record<string, unknown>, sessionCode: string) =>
       runStreamRequest({ sessionCode, goalControl }),
     info,

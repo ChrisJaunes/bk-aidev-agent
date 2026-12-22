@@ -168,9 +168,12 @@ def test_pause_ack_after_durable_graph_exit(database):
     data = dict(
         goal_id=current["goal_id"], run_id=run.run_id, expected_goal_version=1, command_id="pause", action="pause_goal"
     )
-    goals.stop(run.key, data, None, manager=run.manager, session={})
+    queue = []
+    goals.stop(run.key, data, queue.append, manager=run.manager, session={})
+    controller_run = SimpleNamespace(run_id=run.run_id, drain=lambda close: [{"message_id": queue.pop()}])
     controller = SteeringController()
     controller.goals = run
+    controller.run = controller_run
     graph = StateGraph(State)
     graph.add_node("steer", build_input_gate(controller))
     graph.add_edge(START, "steer")

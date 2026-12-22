@@ -399,7 +399,7 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 <tbody>
 <tr>
 <td>enable 开启</td>
-<td>按本轮已保存的 UserMessage 创建目标。已有活跃目标时拒绝重复创建</td>
+<td>不带 goal_id 时从已保存的用户消息创建新目标。带 goal_id 时按下文的暂停编辑流程换版。</td>
 <td>编辑当前显式目标并新增目标用户消息。没有可编辑目标时返回 409</td>
 </tr>
 <tr>
@@ -409,12 +409,15 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 </tr>
 <tr>
 <td>keep 维持现状</td>
-<td>无目标、已完成或已失败时按普通对话处理。暂停且无待答中断时，可在安全检查点上带新补充要求继续。</td>
+<td>无目标或已完成时处理普通对话。paused、failed 时，任意新用户消息都重新激活同一目标。未解决的审批或问询仍须通过 resume 处理。</td>
 <td>普通引导，不改变已有目标或版本</td>
 </tr>
 </tbody>
 </table></div>
 <p><strong>取消模式与停止执行</strong>　cancel 随新的用户输入提交，不强制结束当前对话。取消后旧任务不得再推进，旧卡取消原因记为 mode_cancelled。没有新输入、需要直接停掉执行时使用 stop/。start 不抢占活跃 Run。已有生产者时用 chat_steer/。处于审批中时只允许按原中断协议恢复或显式停止。attach、resume、手动继续和重试均不传模式指令。</p>
+<h4>失败后继续对话</h4>
+<p>用户发送“继续”和“为什么失败了”走相同路径。前端先保存用户消息，再发起默认 keep 的 start。使用内联 input 的普通请求由 SDK 落库一次。服务端复用 goal_id、goal_version、source_message_id 和任务卡 ID，分配新的 run_id，恢复 running 并更新同一张卡。保留任务进度和最新用户要求，不根据措辞选择是否恢复。</p>
+<p>有安全检查点时从该位置恢复。无法确认原图安全时，从已保存的消息和任务记录开始新的推理，先核查执行结果，不重放未确认的工具调用。显式 retry 仍需通过检查点校验。</p>
 <p>显式启动要求 <code>stream=true</code>、非 Flow、非 Legacy、开启 Steering，使用已有 session_code。不要传 thread_id、非空 input 或 resume。末尾连续用户消息中排除 steering 后须恰好有一条可定位的消息，否则返回 409 GOAL_AMBIGUOUS_SOURCE。重复使用同一来源可返回 GOAL_DUPLICATE_START。</p><p>来源绑定后，执行进程再核对最新用户消息。来源变化时以 GOAL_SOURCE_CHANGED 终止启动。退出目标并处理新输入使用 goal_mode=cancel。</p>
 <p><strong>chat_completion/ 的 SSE 顺序</strong>　以下为当前仓库普通 Chat 的业务事件顺序。方括号表示可选，星号表示可重复。等待 worker 时可能先出现 RAW 心跳。为便于阅读，省略可穿插的 STEP、推理和其他业务事件。</p>
 <p><strong>普通回答</strong></p>
@@ -597,9 +600,33 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 </tr>
 </tbody>
 </table></div><p>退出目标并继续普通对话使用下列请求。无新输入时用 stop/ 的 cancel_goal 删除指定目标。</p><pre><code class="language-json">{&quot;session_code&quot;:&quot;s1&quot;,&quot;goal_id&quot;:&quot;g1&quot;,&quot;message_id&quot;:&quot;in5&quot;,&quot;input&quot;:&quot;改为普通讨论&quot;,&quot;execute_kwargs&quot;:{&quot;stream&quot;:true,&quot;persist_input&quot;:true,&quot;goal_mode&quot;:&quot;cancel&quot;}}</code></pre><p>session_code 最长 255 字符，message_id 和 goal_id 最长 128 字符。input 为非空白文本，最多 16000 字符。</p>
+<h4>暂停时修改目标</h4>
+<p>Goal 处于 paused 且没有待处理的审批或问询时，用户可以编辑全文。复用 Steer 的有序补发队列。旧流尚在收尾且收到 STEER_RUN_ENDED 时先等流结束。已无活跃流时直接进入队列。缺少终态快照时只读取会话摘要核对状态。确认仍为同一目标和原执行后，先保存新用户消息，再发起 chat_completion。不得先执行旧目标。目标已经完成、删除或切换会话时不自动补发。</p>
+<h4>第一步 · POST session_content/</h4><pre><code class="language-json">{
+  &quot;session_code&quot;: &quot;s1&quot;,
+  &quot;role&quot;: &quot;user&quot;,
+  &quot;status&quot;: &quot;complete&quot;,
+  &quot;content&quot;: &quot;整理周报并导出 PDF&quot;,
+  &quot;property&quot;: {
+    &quot;goal_mode&quot;: true
+  }
+}</code></pre>
+<h4>第二步 · POST chat_completion/</h4><pre><code class="language-json">{
+  &quot;session_code&quot;: &quot;s1&quot;,
+  &quot;execute_kwargs&quot;: {
+    &quot;stream&quot;: true,
+    &quot;stream_mode&quot;: &quot;start&quot;,
+    &quot;persist_input&quot;: false,
+    &quot;goal_mode&quot;: &quot;enable&quot;,
+    &quot;goal_id&quot;: &quot;g1&quot;,
+    &quot;expected_goal_version&quot;: 1,
+    &quot;previous_run_id&quot;: &quot;r1&quot;
+  }
+}</code></pre>
+<p>上述三个绑定字段对补发编辑必填。校验旧目标、版本及执行归属后，新 Run 使用新全文。正文改变时 goal_id 保持不变，版本加一，分配新卡及来源消息。相同正文不换版。审批或问询未解决时拒绝补发。普通运行中的编辑只传 goal_id。</p>
 <p><strong>连续编辑按服务端接收顺序生效。</strong> 前端可以连续发送多次编辑，无需等待上一版快照。每次新编辑生成独立的 message_id，重试沿用原值。客户端只指定 goal_id，执行绑定和版本递增由服务端负责。</p>
 <ol>
-<li>运行期间按会话、调用者和 message_id 去重。同键同参不重复排队，异参返回 409。同键同参返回原投递结果。用原 message_id 作为 command_id 查询最终状态。</li>
+<li>按会话、调用者和 message_id 去重。同键同参不重复排队，异参返回 409。需要确认结果时原样重发到 chat_steer/。</li>
 <li>同一会话、同一目标的编辑进入同一有序队列。以服务端首次成功入队的顺序为准，多端请求共用该顺序。客户端发送时间、HTTP 回执顺序和消息 ID 均不参与排序。</li>
 <li>逐条读取前一项生效后的目标全文，再判断是否有变化。每次有效修改都新增一条用户消息、结束旧卡、创建新卡。即使一次取出多条编辑，也不能合并为最后一条。最后生效的全文作为当前目标。</li>
 <li>生效前复核目标仍可编辑。目标已结束或被替换时，拒绝未应用的编辑并记录原因，不转投其他目标。任务进度变化和前一条编辑引起的版本变化均不构成冲突。</li>
@@ -662,7 +689,7 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 }
 </code></pre>
 <ol>
-<li>成功投递统一返回 HTTP 202。正文相同时也会先排队，执行边界判定 unchanged 后不发新消息或新卡。用 GET session/s1/?command_id=in2 核对结果。 目标不可编辑时返回 409，不自动转普通请求。</li>
+<li>首次投递返回 HTTP 202。执行边界判定正文相同后返回 unchanged，不发新卡。同键重发时，已结算的操作返回 HTTP 200 及 applied、unchanged 或 rejected。只有 STEER_RUN_ENDED 可以进入有序补发流程，其他冲突不得自动开新 Run。</li>
 <li>生产者在图边界采纳编辑。rawEvent.data.input_id 关联 in2，实际用户消息 ID 为 u2。先写入用户消息，再更新 BKAI 摘要，最后确认命令并发布快照。摘要写入异常时读回，已生效则确认，确定未生效且能定位新记录时补偿本次写入。结果不明时按原键核查，禁止换键重复创建。</li>
 <li>原流按“结束 m1 → 回显 u2 → 创建 m2”发送。新卡 source_message_id=u2。按实际消息 ID 合并回显，历史保留 u1 和 u2。用户可在执行结束后查看修改记录。后续压缩及恢复按新版执行。</li>
 <li>如受理后发生中断或停止，查处理结果确认是否已生效。普通引导保留现有回显和失败处理。</li>
@@ -690,7 +717,7 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 <td>status</td>
 <td>扩展</td>
 <td>是</td>
-<td>published 等通道状态只代表投递。unchanged 从 goal_command.status 获取。</td>
+<td>published 仅代表投递。原样重发同一编辑请求可获取最终 status。</td>
 </tr>
 </tbody>
 </table></div>
@@ -772,15 +799,15 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 <tbody>
 <tr>
 <td>省略 action，普通停止</td>
-<td>停止当前执行。有安全检查点时进入 paused，否则进入 cancelled，reason=user_stop，并清空摘要。未知 action 返回 400 GOAL_ACTION_INVALID，不触发停止。</td>
+<td>普通停止保留显式目标。可安全恢复时进入 paused，否则进入 failed，用户再次发消息可以继续。未知 action 返回 400 GOAL_ACTION_INVALID，不触发停止。</td>
 </tr>
 <tr>
 <td>pause_goal</td>
-<td>受理后在执行边界停止分派工具。新输入冲突时拒绝暂停。图退出后读回检查点，验证通过才确认 applied 并发布 paused。无法确认时回执为 rejected。</td>
+<td>按 Steer 入队顺序处理先前的输入，再停止分派工具。图退出后核验检查点，通过后才确认 applied 并发布 paused，无法确认时回执为 rejected。</td>
 </tr>
 <tr>
 <td>cancel_goal</td>
-<td>校验后清空目标并作废恢复资格。活跃时由结束路径发送 cancelled，非活跃时仅返回 HTTP 回执。applied 后收起目标栏，保留消息历史。</td>
+<td>执行中按 Steer 队列顺序删除，暂停或失败时直接校验并删除。删除成功后清空摘要和恢复资格，收起目标栏，保留历史消息。</td>
 </tr>
 <tr>
 <td>审批或问询</td>
@@ -792,7 +819,25 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 </tr>
 </tbody>
 </table></div>
-<p><strong>安全检查点</strong>　执行 ID 和边界标识须匹配，历史完整，工具调用与结果一一对应，且没有待答中断。允许下一节点为 model、工具已全部返回的 steer 或已安全结束的暂停、验收失败节点。恢复前再次校验，禁止重放结果未知的外部写操作。<br><strong>命令确认</strong>　HTTP 202 表示受理。按 command_id 查询终态，同键重发可返回 HTTP 200 和 rejected。普通停止后通过会话详情核对目标状态。</p><h4>暂停请求 · POST session_content/stop/</h4><pre><code class="language-json">{&quot;session_code&quot;:&quot;s1&quot;,&quot;action&quot;:&quot;pause_goal&quot;,&quot;goal_id&quot;:&quot;g1&quot;,&quot;expected_goal_version&quot;:2,&quot;run_id&quot;:&quot;r1&quot;,&quot;command_id&quot;:&quot;p1&quot;}</code></pre><h4>HTTP 202 · 已受理</h4><pre><code class="language-json">{&quot;session_code&quot;:&quot;s1&quot;,&quot;command_id&quot;:&quot;p1&quot;,&quot;status&quot;:&quot;accepted&quot;,&quot;goal_id&quot;:&quot;g1&quot;}</code></pre><h4>GET session/s1/?command_id=p1 · 受理后被拒绝的示例</h4><pre><code class="language-json">{&quot;goal_command&quot;:{&quot;command_id&quot;:&quot;p1&quot;,&quot;goal_id&quot;:&quot;g1&quot;,&quot;status&quot;:&quot;rejected&quot;,&quot;code&quot;:&quot;GOAL_NOT_RESUMABLE&quot;,&quot;message&quot;:&quot;当前无法安全暂停&quot;}}</code></pre><h4>HTTP 200 · 删除成功</h4><pre><code class="language-json">{&quot;session_code&quot;:&quot;s1&quot;,&quot;command_id&quot;:&quot;c3&quot;,&quot;status&quot;:&quot;applied&quot;,&quot;goal_id&quot;:&quot;g1&quot;,&quot;goal_version&quot;:2,&quot;goal_status&quot;:&quot;cancelled&quot;}</code></pre>
+<p><strong>安全检查点</strong>　执行 ID 和边界标识须匹配，历史完整，工具调用与结果一一对应，且没有待答中断。允许下一节点为 model、工具已全部返回的 steer 或已安全结束的暂停、验收失败节点。恢复前再次校验，禁止重放结果未知的外部写操作。<br><strong>命令确认</strong>　HTTP 202 表示受理。沿用相同 command_id 和参数重发至原接口确认终态，同键重发可返回 HTTP 200 和 rejected。普通停止后通过会话详情核对目标状态。</p><h4>暂停请求 · POST session_content/stop/</h4><pre><code class="language-json">{&quot;session_code&quot;:&quot;s1&quot;,&quot;action&quot;:&quot;pause_goal&quot;,&quot;goal_id&quot;:&quot;g1&quot;,&quot;expected_goal_version&quot;:2,&quot;run_id&quot;:&quot;r1&quot;,&quot;command_id&quot;:&quot;p1&quot;}</code></pre><h4>HTTP 202 · 已受理</h4><pre><code class="language-json">{&quot;session_code&quot;:&quot;s1&quot;,&quot;command_id&quot;:&quot;p1&quot;,&quot;status&quot;:&quot;accepted&quot;,&quot;goal_id&quot;:&quot;g1&quot;}</code></pre><h4>原样重发暂停请求 · HTTP 200</h4><pre><code class="language-json">{
+  &quot;session_code&quot;: &quot;s1&quot;,
+  &quot;command_id&quot;: &quot;p1&quot;,
+  &quot;goal_id&quot;: &quot;g1&quot;,
+  &quot;status&quot;: &quot;rejected&quot;,
+  &quot;code&quot;: &quot;GOAL_NOT_RESUMABLE&quot;,
+  &quot;message&quot;: &quot;无法确认安全检查点&quot;
+}</code></pre><h4>HTTP 200 · 删除成功</h4><pre><code class="language-json">{&quot;session_code&quot;:&quot;s1&quot;,&quot;command_id&quot;:&quot;c3&quot;,&quot;status&quot;:&quot;applied&quot;,&quot;goal_id&quot;:&quot;g1&quot;,&quot;goal_version&quot;:2,&quot;goal_status&quot;:&quot;cancelled&quot;}</code></pre>
+<h4>同一执行内的控制顺序</h4>
+<p>普通引导、运行中编辑、暂停和删除按服务端 Steer 成功入队顺序处理。以入队时的目标和执行校验为准。先前编辑导致的版本递增不影响已入队的暂停或删除。控制标记不写入对话。202 仅表示受理。</p>
+<div class="scroll"><table><thead><tr><th>先入队</th><th>后续操作</th><th>执行结果</th></tr></thead><tbody>
+<tr><td>普通引导或编辑</td><td>普通引导或编辑</td><td>依次采纳。补充要求保留，每次编辑比较上一条生效后的全文。</td></tr>
+<tr><td>编辑 v1 → v2</td><td>按 v1 受理暂停</td><td>先换版，再暂停 v2。暂停回执指向实际生效版本。</td></tr>
+<tr><td>编辑或引导</td><td>删除</td><td>先保存已采纳的用户输入，再删除该目标。</td></tr>
+<tr><td>暂停</td><td>新编辑或引导</td><td>旧 Run 不再受理输入。等待流结束后走 Steer 补发，审批未解决时阻止补发。</td></tr>
+<tr><td>暂停或删除</td><td>其他停止动作</td><td>同键重发返回原结果。新的停止动作在前一操作结束后按最新绑定提交。</td></tr>
+<tr><td>删除</td><td>新编辑</td><td>拒绝修改已删除的目标，不自动新建目标。</td></tr>
+<tr><td>已入队的控制</td><td>自然完成</td><td>先消费队列，再决定是否完成。队列关闭后拒绝新控制。</td></tr>
+</tbody></table></div>
 <div class="scroll"><table>
 <thead>
 <tr>
@@ -1033,12 +1078,12 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 </tbody>
 </table></div>
 <p><strong>目标协议扩展</strong>　中断前插入 GOAL paused。恢复执行后在 RUN_STARTED 之后更新同卡为 running。手动继续和重试沿用新 Run 的事件顺序，不回放不存在的审批卡。旧卡回放只刷新中断记录，不结束当前 Run。</p><p><strong>重复恢复</strong>　同一继续或重试命令返回 HTTP 200 JSON 回执，不另开 SSE。客户端按 Content-Type 分流。applied 仅表示恢复已启动。</p><pre><code class="language-json">{&quot;command_id&quot;:&quot;c4&quot;,&quot;goal_id&quot;:&quot;g1&quot;,&quot;goal_version&quot;:2,&quot;status&quot;:&quot;applied&quot;}</code></pre><p>continue 用于 paused，retry 用于 failed。expected_goal_version 是正整数，command_id 为 1 至 128 字符。手动恢复只接受同一运行的安全终态、下一节点为 model，或工具结果已收齐且下一节点为 steer 的检查点。审批和问询仍需 resume。不要显式传 goal_mode=keep。</p>
-</div></details><details id="query"><summary><b>当前目标</b><span class="route"><small>GET</small><code>session/{session_code}/</code></span><span class="rule"><code class="key">goal_info · goal_command</code>直接恢复目标全文和状态，不返回任务列表。</span></summary><div class="panel">
+</div></details><details id="query"><summary><b>当前目标</b><span class="route"><small>GET</small><code>session/{session_code}/</code></span><span class="rule"><code class="key">session_property.goal_info</code>直接恢复目标全文和状态，不返回任务列表。</span></summary><div class="panel">
 <p><strong>当前目标</strong>　GET <code>session/s1/</code> 返回 session_property.goal_info，前端可直接恢复目标全文和状态。该对象不包含 tasks、步骤状态、任务进度、活动卡 ID 或快照 revision。无需查询消息历史来拼装目标栏。</p>
-<p><strong>更新时机</strong>　显式目标创建、编辑生效、暂停、恢复、完成或失败时，由后端更新目标状态，再推送对应 SSE。单个任务的增删、排序和进度变化不更新会话详情。刷新仅展示已保存的状态。已失败目标只通过 retry 重试。普通对话独立执行，保留原目标的恢复位置，重试时校验对应的检查点。暂停后可显式 continue 或发送新补充要求，待答中断须通过 resume 处理。取消或删除后清空 goal_info，新目标创建时替换。普通对话拆任务不写入 goal_info。</p>
-<p><strong>操作回执</strong>　编辑、暂停或取消的结果不明确时，才在同一接口追加 command_id。goal_command 只回答这一次操作是否生效。正常加载历史无需逐条查询命令。</p>
-<p><strong>run_id 属于执行。</strong> SSE 从 RUN_STARTED.runId、RUN_FINISHED.runId 关联执行，停止请求用 run_id 定位执行，chat_steer/ 由服务端按会话定位当前生产者。任务卡可跨 Run，故不把它放入 GoalContent，也不另加 ACTIVITY_SNAPSHOT 顶层 runId。目标模式下服务端为每次新执行生成唯一 run_id。attach 沿用原值。</p>
-<p>任务卡不携带命令状态。编辑复用请求 message_id，其他目标控制使用 command_id。按会话和调用者去重，同键异参返回 409。结果未知时 GET <code>session/s1/?command_id=in2</code>，示例如下。</p>
+<p><strong>目标栏生命周期</strong>　会话详情中唯一的目标字段是 session_property.goal_info。running、paused、failed 保留目标栏，用户可以继续或删除。completed 自动退出目标栏，刷新后也不再展示，摘要保留供查询。用户手动删除后立即退出目标栏，清空摘要。退出目标模式时清除目标，保留对话。普通任务不更新摘要。</p>
+<p>显式目标创建、换版、恢复及状态变化时更新 BKAI 摘要，再发送对应 SSE。任务进度只通过快照下发。审批和问询沿用中断消息，服务端在恢复前校验中断状态。</p>
+<p><strong>run_id 属于执行。</strong> SSE 从 RUN_STARTED.runId、RUN_FINISHED.runId 关联执行，停止请求用 run_id 定位执行，chat_steer/ 由服务端按会话定位当前生产者。任务卡可跨 Run，故不把它放入 GoalContent，也不另加 ACTIVITY_SNAPSHOT 顶层 runId。目标模式下服务端为每次新执行生成唯一 run_id。attach 沿用原值。cancelled 和 stopped 是结束标识，不能覆盖实际执行 ID 或用于控制操作。</p>
+<p>会话详情不提供命令查询。编辑沿用 message_id，其他控制沿用 command_id，在原接口以相同参数确认结果。会话详情示例如下。</p>
 <pre><code class="language-json">{
   &quot;session_code&quot;: &quot;s1&quot;,
   &quot;session_name&quot;: &quot;周报&quot;,
@@ -1051,14 +1096,8 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
       &quot;source_message_id&quot;: &quot;u2&quot;,
       &quot;run_id&quot;: &quot;r1&quot;
     }
-  },
-  &quot;goal_command&quot;: {
-    &quot;command_id&quot;: &quot;in2&quot;,
-    &quot;status&quot;: &quot;applied&quot;,
-    &quot;goal_id&quot;: &quot;g1&quot;,
-    &quot;goal_version&quot;: 2,
-    &quot;source_message_id&quot;: &quot;u2&quot;
   }
+
 }
 </code></pre>
 <div class="scroll"><table>
@@ -1077,15 +1116,10 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 <td>是</td>
 <td>路径参数，指定会话</td>
 </tr>
-<tr>
-<td>command_id</td>
-<td>目标协议</td>
-<td>否</td>
-<td>查询参数。仅需核对某次操作时传入，编辑用请求 message_id，其他控制用 command_id</td>
-</tr>
+
 </tbody>
 </table></div>
-<h4>GET session/{session_code}/ · HTTP 200 · 会话详情与命令结果</h4><div class="scroll"><table class="response"><thead><tr><th>返回字段</th>
+<h4>GET session/{session_code}/ · HTTP 200 · 会话详情</h4><div class="scroll"><table class="response"><thead><tr><th>返回字段</th>
 <th>来源</th>
 <th>必填</th>
 <th>含义</th>
@@ -1152,58 +1186,11 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 <td>目标非空时</td>
 <td>当前或最近一次执行 ID</td>
 </tr>
-<tr>
-<td>goal_command</td>
-<td>目标协议</td>
-<td>传command_id时</td>
-<td>命令结果对象，查不到返回 null，未查询时省略</td>
-</tr>
-<tr>
-<td>goal_command.command_id</td>
-<td>目标协议</td>
-<td>结果非空时</td>
-<td>命令关联键，编辑时为 Steer 输入键</td>
-</tr>
-<tr>
-<td>goal_command.status</td>
-<td>目标协议</td>
-<td>结果非空时</td>
-<td>accepted 已受理、applied 已生效、unchanged 正文未变化、rejected 已拒绝</td>
-</tr>
-<tr>
-<td>goal_command.goal_id</td>
-<td>目标协议</td>
-<td>结果非空时</td>
-<td>命令针对的目标 ID</td>
-</tr>
-<tr>
-<td>goal_command.goal_version</td>
-<td>目标协议</td>
-<td>applied时</td>
-<td>命令生效时的目标版本，后续编辑不覆盖</td>
-</tr>
-<tr>
-<td>goal_command.source_message_id</td>
-<td>目标协议</td>
-<td>编辑生效时</td>
-<td>编辑产生的用户消息 ID</td>
-</tr><tr><td>goal_command.goal_status</td><td>目标协议</td><td>暂停或删除生效时</td><td>该次命令生效时的 paused 或 cancelled</td></tr>
-<tr>
-<td>goal_command.code</td>
-<td>目标协议</td>
-<td>rejected时</td>
-<td>拒绝原因码</td>
-</tr>
-<tr>
-<td>goal_command.message</td>
-<td>目标协议</td>
-<td>rejected时</td>
-<td>可展示的拒绝说明</td>
-</tr>
+
 </tbody>
 </table></div>
-<p><strong>当前状态和操作结果分开读取。</strong> 如果编辑 in2 产生第 2 版，随后 in3 产生第 3 版，查询 in2 时 goal_command.goal_version 仍为 2，goal_info.goal_version 已为 3。目标栏使用第 3 版。goal_command 是按需返回的操作回执，不写入 session_property。</p>
-<p>400 表示参数非法，403/404 表示无权或不存在，409 表示来源、目标版本、执行或状态冲突，503 表示结果未知。目标动作禁止触发普通 Steer 的 409 自动新开聊天。先读回，必要时用原键重试。</p><p><strong>错误响应</strong>　插件冲突响应的外层 code 为字符串 409。message.code 表示业务码，message.message 为可展示的原因。</p><pre><code class="language-json">{&quot;result&quot;:false,&quot;data&quot;:null,&quot;code&quot;:&quot;409&quot;,&quot;message&quot;:{&quot;code&quot;:&quot;GOAL_STALE&quot;,&quot;message&quot;:&quot;目标或执行已变化，请刷新后重试&quot;},&quot;trace_id&quot;:&quot;trace1&quot;}</code></pre>
+
+<p>400 表示参数非法，403/404 表示无权或不存在，409 表示来源、目标版本、执行或状态冲突，503 表示结果未知。仅 STEER_RUN_ENDED 按前述条件进入补发队列。先读回，必要时用原键重试。</p><p><strong>错误响应</strong>　插件冲突响应的外层 code 为字符串 409。message.code 表示业务码，message.message 为可展示的原因。</p><pre><code class="language-json">{&quot;result&quot;:false,&quot;data&quot;:null,&quot;code&quot;:&quot;409&quot;,&quot;message&quot;:{&quot;code&quot;:&quot;GOAL_STALE&quot;,&quot;message&quot;:&quot;目标或执行已变化，请刷新后重试&quot;},&quot;trace_id&quot;:&quot;trace1&quot;}</code></pre>
 <h4>HTTP 异常回执 · 引导、接管和目标控制</h4><div class="scroll"><table class="response"><thead><tr><th>返回字段</th>
 <th>来源</th>
 <th>必填</th>
@@ -1225,7 +1212,7 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 </tr>
 </tbody>
 </table></div><p>来源冲突查 GOAL_AMBIGUOUS_SOURCE、GOAL_DUPLICATE_START。运行冲突查 GOAL_BUSY、GOAL_STALE。恢复失败查 GOAL_NOT_RESUMABLE、GOAL_INTERRUPT_PENDING。已建流的失败也可能通过 RUN_ERROR 返回。</p>
-</div></details><details id="bkai"><summary><b>平台读写</b><span class="route"><small>BKAI</small><code>session/{session_code}/</code></span><span class="rule"><code class="key">插件 → BKAI · GET / PUT</code>会话摘要的写入、读取与清空。</span></summary><div class="panel"><p><strong>存储边界</strong>　插件通过 Session PUT 单独提交 goal_info。BKAI 负责字段校验、存储和读取。GET 透传平台摘要，命令回执由插件提供。</p><p>以下路径相对 <code>/openapi/aidev/resource/v1/chat/</code>。平台需支持局部更新、保留其他属性和显式 null 清空。</p><div class="scroll"><table class="response"><thead><tr><th>接口</th><th>输入</th><th>输出或处理</th></tr></thead><tbody><tr><td>PUT session/{session_code}/</td><td>session_property.goal_info，见下例</td><td>显式 result=false 视为更新失败。仅任务变更时不调用。</td></tr><tr><td>GET session/{session_code}/</td><td>路径中的 session_code</td><td>data.session_property.goal_info，六字段摘要，不含任务和命令。</td></tr><tr><td>POST session_content/</td><td>用户原文、属性、消息 ID</td><td>编辑落库时检查 data.id 或可解析的逻辑消息 ID。</td></tr><tr><td>GET session_content/content/</td><td>查询参数 session_code</td><td>按时间顺序返回消息数组，保留 ID 和 steering 标记。</td></tr><tr><td>POST session_content/stop/</td><td>session_code，可附 producer_active，移除 run_id</td><td>普通停止或删除活跃目标时调用。pause_goal 不调用。</td></tr></tbody></table></div><h4>PUT · 创建、换版、暂停、恢复或终态更新</h4><pre><code class="language-json">{&quot;session_property&quot;:{&quot;goal_info&quot;:{&quot;goal_id&quot;:&quot;g1&quot;,&quot;goal_version&quot;:2,&quot;goal_content&quot;:&quot;整理周报并导出 PDF&quot;,&quot;goal_status&quot;:&quot;running&quot;,&quot;source_message_id&quot;:&quot;u2&quot;,&quot;run_id&quot;:&quot;r1&quot;}}}</code></pre><h4>PUT · 清空目标</h4><pre><code class="language-json">{&quot;session_property&quot;:{&quot;goal_info&quot;:null}}</code></pre></div></details></section><section><h2>执行任务管理</h2><details id="snapshot"><summary><b>任务快照</b><span class="route"><small>SSE</small><code>ACTIVITY_SNAPSHOT</code></span><span class="rule"><code class="key">activityType="GOAL" · replace=true</code>同版复用 messageId，任务变化时整卡更新。</span></summary><div class="panel">
+</div></details><details id="bkai"><summary><b>平台读写</b><span class="route"><small>BKAI</small><code>session/{session_code}/</code></span><span class="rule"><code class="key">插件 → BKAI · GET / PUT</code>会话摘要的写入、读取与清空。</span></summary><div class="panel"><p><strong>存储边界</strong>　插件通过 Session PUT 单独提交 goal_info。BKAI 负责字段校验、存储和读取。GET 透传平台摘要，操作结果由原控制接口返回。</p><p>以下路径相对 <code>/openapi/aidev/resource/v1/chat/</code>。平台需支持局部更新、保留其他属性和显式 null 清空。</p><div class="scroll"><table class="response"><thead><tr><th>接口</th><th>输入</th><th>输出或处理</th></tr></thead><tbody><tr><td>PUT session/{session_code}/</td><td>session_property.goal_info，见下例</td><td>显式 result=false 视为更新失败。仅任务变更时不调用。</td></tr><tr><td>GET session/{session_code}/</td><td>路径中的 session_code</td><td>data.session_property.goal_info，六字段摘要，不含任务和命令。</td></tr><tr><td>POST session_content/</td><td>用户原文、属性、消息 ID</td><td>编辑落库时检查 data.id 或可解析的逻辑消息 ID。</td></tr><tr><td>GET session_content/content/</td><td>查询参数 session_code</td><td>按时间顺序返回消息数组，保留 ID 和 steering 标记。</td></tr><tr><td>POST session_content/stop/</td><td>session_code，可附 producer_active，移除 run_id</td><td>仅普通停止调用。目标暂停和删除通过控制队列处理。</td></tr></tbody></table></div><h4>PUT · 创建、换版、暂停、恢复或终态更新</h4><pre><code class="language-json">{&quot;session_property&quot;:{&quot;goal_info&quot;:{&quot;goal_id&quot;:&quot;g1&quot;,&quot;goal_version&quot;:2,&quot;goal_content&quot;:&quot;整理周报并导出 PDF&quot;,&quot;goal_status&quot;:&quot;running&quot;,&quot;source_message_id&quot;:&quot;u2&quot;,&quot;run_id&quot;:&quot;r1&quot;}}}</code></pre><h4>PUT · 清空目标</h4><pre><code class="language-json">{&quot;session_property&quot;:{&quot;goal_info&quot;:null}}</code></pre></div></details></section><section><h2>执行任务管理</h2><details id="snapshot"><summary><b>任务快照</b><span class="route"><small>SSE</small><code>ACTIVITY_SNAPSHOT</code></span><span class="rule"><code class="key">activityType="GOAL" · replace=true</code>同版复用 messageId，任务变化时整卡更新。</span></summary><div class="panel">
 <p><strong>有变化就发送 ACTIVITY_SNAPSHOT，固定 activityType=&quot;GOAL&quot;。</strong> 每版只分配一个 messageId。进度、暂停、恢复、失败、完成都更新同一张实时卡。编辑目标全文保留 goal_id，goal_version 加一，分配新 messageId，revision 从 1 重新开始。</p>
 <p>以下为 SSE 的 data 值。实际传输每条事件占一行，后接空行。外层使用 AG-UI 字段名，content 直接传对象，replace 固定 true。每次完整替换，不另发 CUSTOM goal_snapshot 或 ACTIVITY_DELTA。</p>
 <pre><code class="language-json">{
@@ -1398,7 +1385,7 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 <td>reason</td>
 <td>目标协议</td>
 <td>否</td>
-<td>revised 表示换版，removed 表示删除，mode_cancelled 表示退出目标模式，user_stop 表示普通停止且无法恢复。</td>
+<td>revised 表示换版，removed 表示删除，mode_cancelled 表示退出目标模式。</td>
 </tr>
 </tbody>
 </table></div>
@@ -1517,7 +1504,7 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 <td>failed</td>
 <td>失败</td>
 <td>失败</td>
-<td>未通过验收或执行异常且无法确认安全恢复。正在执行的步骤投影为 failed。仅允许显式 retry 并重新校验检查点。</td>
+<td>未通过验收或执行异常且无法确认安全恢复。失败目标保留在目标栏。任意新消息均激活原目标，显式 retry 须校验安全检查点。</td>
 </tr>
 <tr>
 <td>cancelled</td>
@@ -1528,7 +1515,7 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 </tbody>
 </table></div>
 <p>问询、审批详情及 interruptId 仅从现有中断协议获取。中断未解决时不能继续。暂停或中断时冻结执行中的步骤，恢复时只恢复可执行项。普通任务组完成以本组任务验收为准。目标模式下全部步骤完成仍可能处于交付阶段，禁止用 RUN_FINISHED、工具返回、STEP_FINISHED 或任务计数推断目标完成。</p>
-<p><strong>状态映射</strong>　pending、completed、failed、skipped 原样映射，in_progress 映射 running，deleted 从列表移除。paused 和 cancelled 由执行生命周期投影。换版通过 Overwrite 清空任务。</p><p><strong>显式目标的验收</strong>　有效任务须全部 completed 或 skipped，允许没有任务。QualityGate 结合最新目标、补充要求、最近最多 10 条工具结果及最终交付进行判断。判断不可用或不明确时不确认完成。同次运行验收通过且无新输入或暂停请求才生成 completed。</p>
+<p><strong>状态映射</strong>　pending、completed、failed、skipped 原样映射，in_progress 映射 running，deleted 从列表移除。paused 和 cancelled 由执行生命周期投影。换版继承原任务列表。</p><p><strong>显式目标的验收</strong>　有效任务须全部 completed 或 skipped，允许没有任务。QualityGate 结合最新目标、补充要求、最近最多 10 条工具结果及最终交付进行判断。判断不可用或不明确时不确认完成。同次运行验收通过且无新输入或暂停请求才生成 completed。</p>
 </div></details><details id="order"><summary><b>事件顺序</b><span class="route"><small>SSE</small><code>RUN_STARTED → RUN_FINISHED</code></span><span class="rule"><code class="key">正常执行 · 编辑 · 中断 · 恢复</code>查看不同执行路径的事件发送顺序。</span></summary><div class="panel">
 <div class="scroll"><table>
 <thead>
@@ -1564,7 +1551,7 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 </tr>
 </tbody>
 </table></div>
-<p>表中 GOAL 均指 ACTIVITY_SNAPSHOT。允许心跳、工具事件和文本分片穿插。助手文本仍使用 TEXT_MESSAGE_START / CONTENT / END，独立 messageId。成功时可在 RUN_FINISHED 前补发历史。MESSAGES_SNAPSHOT 仅更新聊天记录，不包含 GOAL 活动，也不覆盖实时任务卡。</p><p><strong>恢复入口</strong>　paused 使用 continue，failed 使用 retry。遇到审批或问询时使用中断恢复协议。收到 RUN_ERROR 不得自行覆盖目标状态。</p>
+<p>表中 GOAL 均指 ACTIVITY_SNAPSHOT。允许心跳、工具事件和文本分片穿插。助手文本仍使用 TEXT_MESSAGE_START / CONTENT / END，独立 messageId。成功时可在 RUN_FINISHED 前补发历史。MESSAGES_SNAPSHOT 仅更新聊天记录，不包含 GOAL 活动，也不覆盖实时任务卡。</p><p><strong>恢复入口</strong>　手动恢复时 paused 使用 continue，failed 使用 retry。发送普通消息也会激活暂停或失败的目标。遇到审批或问询时使用中断恢复协议。收到 RUN_ERROR 不得自行覆盖目标状态。</p>
 </div></details><details id="example"><summary><b>换版示例</b><span class="route"><small>DEMO</small><code>Word → PDF</code></span><span class="rule"><code class="key">m1 → u2 → m2</code>切换示例查看旧卡结束、用户消息回显和新版创建。</span></summary><div class="panel"><div class="demo"><small>快照回放　/　点击切换查看事件正文</small><h3>从 Word 改为 PDF，保留 u1，新增用户消息 u2</h3><input type="radio" name="v" id="v0" checked><label for="v0">① 原版执行</label><input type="radio" name="v" id="v1" ><label for="v1">② 结束旧卡</label><input type="radio" name="v" id="v2" ><label for="v2">③ 新版生效</label><input type="radio" name="v" id="v3" ><label for="v3">普通对话拆任务</label><article class="d0"><div><small>m1　/　g1　·　版本 1　·　修订 2</small><h3>整理周报并导出 Word</h3><b>用户消息 u1 · 两项并行执行</b><p></p><div>✓ 已完成　汇总数据</div><div>◉ 进行中　撰写摘要</div><div>◉ 进行中　绘制趋势图</div><div>○ 待执行　导出 Word</div></div><div><small>ACTIVITY_SNAPSHOT　/　GOAL</small><pre>{
   &quot;type&quot;: &quot;ACTIVITY_SNAPSHOT&quot;,
   &quot;activityType&quot;: &quot;GOAL&quot;,
@@ -1648,7 +1635,7 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
       }
     ]
   }
-}</pre></div></article><article class="d2"><div><small>m2　/　g1　·　版本 2　·　修订 1</small><h3>整理周报并导出 PDF</h3><b>新增用户消息 u2 · 新卡 m2</b><p></p><div>任务列表已清空，等待重新规划</div></div><div><small>ACTIVITY_SNAPSHOT　/　GOAL</small><pre>{
+}</pre></div></article><article class="d2"><div><small>m2　/　g1　·　版本 2　·　修订 1</small><h3>整理周报并导出 PDF</h3><b>新增用户消息 u2 · 新卡 m2</b><p></p><div>✓ 已完成　汇总数据</div><div>执行中　撰写摘要</div><div>执行中　绘制趋势图</div><div>待核对　导出 Word</div></div><div><small>ACTIVITY_SNAPSHOT　/　GOAL</small><pre>{
   &quot;type&quot;: &quot;ACTIVITY_SNAPSHOT&quot;,
   &quot;activityType&quot;: &quot;GOAL&quot;,
   &quot;messageId&quot;: &quot;m2&quot;,
@@ -1660,13 +1647,36 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
     &quot;source_message_id&quot;: &quot;u2&quot;,
     &quot;goal_content&quot;: &quot;整理周报并导出 PDF&quot;,
     &quot;goal_status&quot;: &quot;running&quot;,
-    &quot;tasks&quot;: []
-
-
-
-
-
-
+    &quot;tasks&quot;: [
+      {
+        &quot;task_id&quot;: &quot;task_a1b2c3d4e5f6&quot;,
+        &quot;subject&quot;: &quot;汇总数据&quot;,
+        &quot;description&quot;: &quot;汇总本周各渠道的访问量和转化率&quot;,
+        &quot;status&quot;: &quot;completed&quot;
+      },
+      {
+        &quot;task_id&quot;: &quot;task_b2c3d4e5f607&quot;,
+        &quot;subject&quot;: &quot;撰写摘要&quot;,
+        &quot;description&quot;: &quot;说明转化率变化最大的两个渠道&quot;,
+        &quot;status&quot;: &quot;running&quot;
+      },
+      {
+        &quot;task_id&quot;: &quot;task_c3d4e5f60718&quot;,
+        &quot;subject&quot;: &quot;绘制趋势图&quot;,
+        &quot;description&quot;: &quot;按日绘制各渠道访问量折线图&quot;,
+        &quot;status&quot;: &quot;running&quot;
+      },
+      {
+        &quot;task_id&quot;: &quot;task_d4e5f6071829&quot;,
+        &quot;subject&quot;: &quot;导出 Word&quot;,
+        &quot;description&quot;: &quot;合并摘要和趋势图并校验文档&quot;,
+        &quot;status&quot;: &quot;pending&quot;,
+        &quot;blocked_by&quot;: [
+          &quot;task_b2c3d4e5f607&quot;,
+          &quot;task_c3d4e5f60718&quot;
+        ]
+      }
+    ]
 
   }
 }</pre></div></article><article class="d3"><div><small>m3　/　g2　·　版本 1　·　修订 1</small><h3>普通任务组</h3><b>目标全文为空 · 仅显示任务卡</b><p></p><div>◉ 进行中　核对数据</div></div><div><small>ACTIVITY_SNAPSHOT　/　GOAL</small><pre>{
@@ -1745,7 +1755,8 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
   }
 }
 </code></pre>
-<p><strong>新版首次快照</strong>　换版后重新规划，任务列表从 tasks=[] 开始。旧卡已完成的记录保留，后续进度由新卡全量快照更新。</p>
+<p><strong>新版首次快照</strong>　保留原任务 ID、依赖、进度和已产生的成果。旧卡的 cancelled 只表示旧版本结束，不改变真实任务。Agent 先用 TaskList 核查现状，再用 TaskUpdate 修订任务，跳过或删除失效步骤，只用 TaskCreate 补齐缺项。</p>
+<p>示例中新版首帧仍显示原导出任务。随后模型可复用汇总数据、核对摘要和趋势图，将导出 Word 调整为导出 PDF。已成功的外部写操作不得重复执行，结果不明时先核查。工具侧负责提供幂等保障。</p>
 <pre><code class="language-json">{
   &quot;type&quot;: &quot;ACTIVITY_SNAPSHOT&quot;,
   &quot;activityType&quot;: &quot;GOAL&quot;,
@@ -1758,13 +1769,36 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
     &quot;source_message_id&quot;: &quot;u2&quot;,
     &quot;goal_content&quot;: &quot;整理周报并导出 PDF&quot;,
     &quot;goal_status&quot;: &quot;running&quot;,
-    &quot;tasks&quot;: []
-
-
-
-
-
-
+    &quot;tasks&quot;: [
+      {
+        &quot;task_id&quot;: &quot;task_a1b2c3d4e5f6&quot;,
+        &quot;subject&quot;: &quot;汇总数据&quot;,
+        &quot;description&quot;: &quot;汇总本周各渠道的访问量和转化率&quot;,
+        &quot;status&quot;: &quot;completed&quot;
+      },
+      {
+        &quot;task_id&quot;: &quot;task_b2c3d4e5f607&quot;,
+        &quot;subject&quot;: &quot;撰写摘要&quot;,
+        &quot;description&quot;: &quot;说明转化率变化最大的两个渠道&quot;,
+        &quot;status&quot;: &quot;running&quot;
+      },
+      {
+        &quot;task_id&quot;: &quot;task_c3d4e5f60718&quot;,
+        &quot;subject&quot;: &quot;绘制趋势图&quot;,
+        &quot;description&quot;: &quot;按日绘制各渠道访问量折线图&quot;,
+        &quot;status&quot;: &quot;running&quot;
+      },
+      {
+        &quot;task_id&quot;: &quot;task_d4e5f6071829&quot;,
+        &quot;subject&quot;: &quot;导出 Word&quot;,
+        &quot;description&quot;: &quot;合并摘要和趋势图并校验文档&quot;,
+        &quot;status&quot;: &quot;pending&quot;,
+        &quot;blocked_by&quot;: [
+          &quot;task_b2c3d4e5f607&quot;,
+          &quot;task_c3d4e5f60718&quot;
+        ]
+      }
+    ]
 
   }
 }
@@ -1918,10 +1952,10 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 <td>恢复执行后由生产者发送最新全量快照</td>
 </tr>
 <tr>
-<td>已完成或失败</td>
-<td>显示最终目标状态</td>
+<td>已完成</td>
+<td>自动退出目标栏</td>
 <td>无流时不重建任务列表，交付内容查看助手回复</td>
-</tr>
+</tr><tr><td>已失败</td><td>保留目标栏</td><td>发送任意普通消息重新激活原目标。无流时不重建任务列表。</td></tr>
 <tr>
 <td>目标已取消或删除</td>
 <td>goal_info 为 null 或缺失，收起目标栏</td>
@@ -1937,7 +1971,7 @@ details{scroll-margin-top:12px}summary b{font-weight:600}
 <ol>
 <li>会话详情与消息历史可并行加载。历史截断、筛选或缺少来源气泡都不妨碍显示当前目标。禁止根据 property.goal_mode 重新激活目标。</li>
 <li>任务状态由运行时维护。已有流可通过 attach 回放缓存，恢复执行可从图检查点生成完整快照。缓存与检查点均不作为聊天历史。若无流或缓存失效，只展示可确认的目标状态，不自动启动新 Run。</li>
-<li>同一 goal_id 先比较 goal_version，同版仅接受更高 revision。revised 只结束旧卡，取消后忽略该目标的迟到帧。对已投递但未确认的操作，按原键退避查询，直到 applied、unchanged 或 rejected。超时保留幂等键并提示核对状态。</li>
+<li>同一 goal_id 先比较 goal_version，同版仅接受更高 revision。revised 只结束旧卡，取消后忽略该目标的迟到帧。对已投递但未确认的操作，按原键退避重发至原接口，直到 applied、unchanged 或 rejected。超时保留幂等键并提示核对状态。</li>
 </ol>
 </div></details><details id="tools"><summary><b>任务工具</b><span class="route"><small>SDK</small><code>TaskCreate · TaskUpdate</code></span><span class="rule"><code class="key">批量入参 · JSON 结果</code>模型工具的参数与返回值，不增加 Web 路由。</span></summary><div class="panel"><p>TaskCreate 和 TaskUpdate 接收非空 tasks 数组，单项也使用数组。任务工具在普通对话和目标模式下使用相同契约。</p><p>工具返回的 ToolMessage.content 是 JSON 字符串，下表展示解码后的结果。ID 由工具生成，必须原样复制。一次批量写入按输入顺序返回，单项校验失败时整批不提交。</p><div class="scroll"><table class="response"><thead><tr><th>工具</th><th>请求示例</th><th>成功结果示例</th></tr></thead><tbody><tr><td>TaskCreate</td><td>{"tasks":[{"subject":"汇总数据","description":"核对本周数据"}]}</td><td>{"tasks":[{"task_id":"task_a1b2c3d4e5f6","subject":"汇总数据","status":"pending"}]}</td></tr><tr><td>TaskUpdate</td><td>{"tasks":[{"task_id":"task_a1b2c3d4e5f6","status":"completed"}]}</td><td>{"tasks":[{"task_id":"task_a1b2c3d4e5f6","status":"completed"}]}</td></tr><tr><td>TaskGet</td><td>{"task_id":"task_a1b2c3d4e5f6"}</td><td>返回单项详情，含 description、blocked_by、blocks、metadata 和时间戳。未找到返回 error。</td></tr><tr><td>TaskList</td><td>{}</td><td>{"tasks":[{"task_id":"task_a1b2c3d4e5f6","subject":"汇总数据","status":"completed","owner":null,"blocked_by":null}]}</td></tr></tbody></table></div><p>创建项必填 subject、description，可选 active_form、owner、metadata。更新项必填 task_id 和至少一个更新字段，同批 ID 不重复。可更新上述字段、status、add_blocked_by、add_blocks。跳过时用 description 补充原因。</p><p>工具状态为 pending、in_progress、completed、failed、skipped、deleted。TaskList、TaskGet 和快照统一使用 blocked_by。已完成、已跳过和已删除的依赖不再阻塞任务。</p></div></details></section></main><script>
 const items=[...document.querySelectorAll('details')],btn=document.querySelector('#all');

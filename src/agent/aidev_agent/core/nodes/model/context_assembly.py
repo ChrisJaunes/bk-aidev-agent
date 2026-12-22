@@ -190,7 +190,11 @@ class ContextAssembly:
             ctx.prompt_slots.human += (
                 "\n当前用户目标全文（替代旧版本）："
                 + variable
-                + "\n保留用户补充要求。用 TaskCreate 的 tasks 数组一次创建已确定的步骤，按返回的 task_id 用 TaskUpdate 的 tasks 数组批量更新同时发生的状态变化。交付前逐项核对最新目标、补充要求和实际产物，说明结果及验收依据。"
+                + "\n保留用户补充要求。目标修改或失败后继续时，先用 TaskList 核对现有任务和执行结果，按最新目标重新规划。"
+                "复用仍适用的成果和任务 ID，用 TaskUpdate 调整任务、依赖和状态，跳过或删除不再需要的步骤，仅创建缺少的任务。"
+                "已成功的外部写操作不得重复执行，结果未知时先查询确认。"
+                "用 TaskCreate 的 tasks 数组一次创建已确定的步骤，按返回的 task_id 用 TaskUpdate 的 tasks 数组批量更新同时发生的状态变化。"
+                "交付前逐项核对最新目标、补充要求和实际产物，说明结果及验收依据。"
             )
 
         if ctx.assembly_cache is not None:

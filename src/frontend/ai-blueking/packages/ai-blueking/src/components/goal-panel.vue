@@ -9,20 +9,23 @@
     >
       <b>{{ labels[goal.goal_status] }}</b>
       <span class="goal-title">{{ goal.goal_content }}</span>
-      <template v-if="goal.goal_status === 'running' && helper.agent.isChatting.value">
-        <button
-          type="button"
-          @click="draft = goal.goal_content"
-        >
-          编辑
-        </button>
-        <button
-          type="button"
-          @click="send('pause_goal')"
-        >
-          暂停
-        </button>
-      </template>
+      <button
+        v-if="
+          (goal.goal_status === 'running' && helper.agent.isChatting.value) ||
+          (goal.goal_status === 'paused' && !helper.agent.goalBlocked())
+        "
+        type="button"
+        @click="draft = goal.goal_content"
+      >
+        编辑
+      </button>
+      <button
+        v-if="goal.goal_status === 'running' && helper.agent.isChatting.value"
+        type="button"
+        @click="send('pause_goal')"
+      >
+        暂停
+      </button>
       <button
         v-if="
           ['paused', 'failed'].includes(goal.goal_status) &&
@@ -50,7 +53,7 @@
       {{ goals.enabled.value ? '下一条消息将设为目标 ×' : '＋ 设定目标' }}
     </button>
     <form
-      v-if="draft !== undefined"
+      v-if="draft !== undefined && goal && !helper.agent.goalBlocked()"
       class="goal-row"
       @submit.prevent="send('edit')"
     >
@@ -72,7 +75,7 @@
       </button>
     </form>
     <details
-      v-if="card?.tasks?.length"
+      v-if="card?.tasks?.length && (goal || !card.goal_content)"
       open
     >
       <summary>
@@ -112,11 +115,7 @@
     cancelled: '已取消',
     skipped: '已跳过',
   };
-  const goal = computed(() =>
-    goals.current.value === undefined
-      ? props.helper.session.current.value?.sessionProperty?.goalInfo
-      : goals.current.value,
-  );
+  const goal = goals.visible;
   const card = goals.card;
   let retry: { key: string; id: string } | undefined;
   watch(
@@ -143,7 +142,10 @@
     retry = { key, id };
     error.value = '';
     try {
-      await goals.control(session, g, action, id, text);
+      if (action === 'edit') {
+        if (!text?.trim() || props.helper.agent.goalBlocked()) return;
+        await props.helper.agent.editGoal(session, g, text, id);
+      } else await goals.control(session, g, action, id);
       if (code.value === session && retry?.id === id) {
         if (draft.value === text) draft.value = undefined;
         retry = undefined;

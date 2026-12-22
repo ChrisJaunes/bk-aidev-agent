@@ -1,4 +1,4 @@
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import type { IMediatorModule } from '../mediator';
 
 type Status = 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
@@ -27,6 +27,11 @@ class GoalRejected extends Error {
 export function useGoals(mediator: IMediatorModule) {
   const enabled = ref(false);
   const current = ref<GoalInfo | null>();
+  const visible = computed(() => {
+    const value =
+      current.value === undefined ? mediator.session?.current?.value?.sessionProperty?.goalInfo : current.value;
+    return value?.goal_status === 'completed' || value?.goal_status === 'cancelled' ? null : value;
+  });
   const card = ref<Card>();
   const session = ref('');
   const ignored = new Set<string>();
@@ -47,7 +52,7 @@ export function useGoals(mediator: IMediatorModule) {
     if (session.value !== code) reset(code);
     if (event.type === 'RUN_STARTED') {
       run = event.runId;
-      if (!card.value?.goal_content) card.value = undefined;
+      if (!card.value?.goal_content || card.value.goal_status === 'completed') card.value = undefined;
     }
     if (event.type !== 'ACTIVITY_SNAPSHOT' || event.activityType !== 'GOAL') return;
     const next = event.content;
@@ -78,13 +83,12 @@ export function useGoals(mediator: IMediatorModule) {
     }
     current.value = { ...next, run_id: run };
   }
-  async function reconcile(code: string, id?: string) {
+  async function reconcile(code: string) {
     const ticket = epoch;
     const data = await mediator.http?.fetchClient.get<{
       session_property?: { goal_info?: GoalInfo };
-      goal_command?: Receipt;
-    }>(`session/${encodeURIComponent(code)}/`, id ? { command_id: id } : {});
-    if (data && ticket === epoch && session.value === code && (!id || data.goal_command?.status === 'applied')) {
+    }>(`session/${encodeURIComponent(code)}/`, {});
+    if (data && ticket === epoch && session.value === code) {
       current.value = data.session_property?.goal_info ?? null;
       if (
         !current.value ||
@@ -94,46 +98,35 @@ export function useGoals(mediator: IMediatorModule) {
       )
         card.value = undefined;
     }
-    return data?.goal_command;
   }
-  async function control(
-    code: string,
-    g: GoalInfo,
-    action: 'pause_goal' | 'cancel_goal' | 'edit',
-    id: string,
-    text?: string,
-  ) {
-    const body = { session_code: code, goal_id: g.goal_id };
-    let receipt: Receipt | undefined;
-    try {
-      receipt =
-        action === 'edit'
-          ? ((await mediator.http?.agent.steer({
-              ...body,
-              message_id: id,
-              input: text,
-              execute_kwargs: { stream: true, stream_mode: 'start', persist_input: true, goal_mode: 'enable' },
-            })) as Receipt)
-          : await mediator.http?.fetchClient.post<Receipt>('session_content/stop/', {
-              ...body,
-              command_id: id,
-              action,
-              run_id: g.run_id,
-              expected_goal_version: g.goal_version,
-            });
-    } catch (error) {
-      receipt = await reconcile(code, id);
-      if (!receipt) throw error;
-    }
-    // A successful delivery can still be rejected at the next graph boundary.
+
+  async function confirm(code: string, send: () => Promise<Receipt | undefined>, first?: Receipt) {
+    let receipt = first ?? (await send());
     for (let attempt = 0; attempt < 12; attempt++) {
       if (session.value !== code) return;
       if (receipt?.status === 'rejected') throw new GoalRejected(receipt.message || '操作已被拒绝');
-      if (receipt?.status === 'applied' || receipt?.status === 'unchanged') break;
+      if (receipt?.status === 'applied' || receipt?.status === 'unchanged') return receipt;
       if (attempt === 11) throw new Error('操作结果尚未确认');
       await new Promise(resolve => setTimeout(resolve, Math.min(250 * 2 ** attempt, 2000)));
       if (session.value !== code) return;
-      receipt = await reconcile(code, id);
+      receipt = await send();
+    }
+  }
+
+  async function control(code: string, g: GoalInfo, action: 'pause_goal' | 'cancel_goal', id: string) {
+    const body = {
+      session_code: code,
+      goal_id: g.goal_id,
+      command_id: id,
+      action,
+      run_id: g.run_id,
+      expected_goal_version: g.goal_version,
+    };
+    const receipt = await confirm(code, async () =>
+      mediator.http?.fetchClient.post<Receipt>('session_content/stop/', body),
+    );
+    if (action === 'pause_goal' && receipt?.status === 'applied' && current.value?.goal_status !== 'paused') {
+      await reconcile(code);
     }
     if (action === 'cancel_goal' && session.value === code && receipt?.status === 'applied') {
       ignored.add(g.goal_id);
@@ -145,5 +138,5 @@ export function useGoals(mediator: IMediatorModule) {
     }
     return receipt;
   }
-  return { enabled, session, current, card, reset, receive, control, reconcile };
+  return { enabled, session, current, visible, card, reset, receive, control, confirm, reconcile };
 }
