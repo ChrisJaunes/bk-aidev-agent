@@ -1,31 +1,14 @@
 # GenUI 追问按钮联调
 
-本示例使用独立前端目录，后端保持当前分支。依赖 Node 22、pnpm 10 和本地可用的前端提交 c2d6672e（feat/generative_ui）。从仓库根目录执行以下命令，生成的临时目录在服务运行期间需要保留。
+从仓库根目录运行以下命令。需要 Node 22、pnpm 10、Python 3.11、uv 和 patch。
 
 ```bash
-set -e
-demo="$PWD/dev/gen_ui"
-ui="$(mktemp -d)"
-git archive c2d6672e6b78f7133c5cf783bebea9aa89f214b0 src/frontend | tar -x -C "$ui" --strip-components=2
-cd "$ui"
-git apply "$demo/chat-window.patch"
-cp "$demo"/*.mjs "$demo/prompt.md" ai-blueking/packages/chat-x/
-cp "$demo/local_genui.py" .
-cd ai-blueking
-pnpm install --frozen-lockfile --ignore-scripts
-pnpm --filter @blueking/chat-helper exec bk-cli-service build
-pnpm --filter @blueking/chat-x exec vite build
-pnpm --filter @blueking/ai-blueking exec tsx ./scripts/vite.build.ts
-cd packages/chat-x
-node --test followup.test.mjs
-node export-contract.mjs "$ui/followup.json"
-cd "$ui"
-pnpm --filter frontend install --no-frozen-lockfile --ignore-scripts
-cd publish-template
-pnpm run build
-cp dist/index.html dist/home.html
-echo "$ui"
+bash dev/gen_ui/build.sh
 ```
+
+脚本从 [feat/generative_ui 的 d2e37eba](https://github.com/TencentBlueKing/bk-aidev-agent/commit/d2e37eba4cf3fe14c510f3f602b675b74a5289e4) 导出前端，在独立临时目录应用本分支的按钮补丁、执行动作测试、导出契约，用当前 HEAD 的 Django 插件源码打包。缺少该提交时优先从 github-tb 获取，未配置该 remote 时使用上游 HTTPS 地址。可用 GENUI_FRONTEND_REMOTE 指定其他地址。
+
+构建结束会输出 GENUI_DEMO_DIR。目录下的 `dist/*.whl` 是带有本地版本标记的 aidev-ai-blueking 联调包，包含页面和静态资源。后端仍需同次生成的 `followup.json` 和 `local_genui.py`。以下开发配置直接加载构建目录，无需安装 wheel，服务运行期间请保留该目录。
 
 将上面输出的目录加入本地 Django 的 PYTHONPATH，设置 BKAPP_CHAT_USE_CELERY=0 并在本地 settings 中加入以下配置。GENUI_DEMO_DIR 取上面的目录路径。
 
